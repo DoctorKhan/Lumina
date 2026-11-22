@@ -14,6 +14,8 @@
         import { relaunch } from '@tauri-apps/plugin-process';
         import { open as openDialog, save as saveDialog, message as messageDialog, ask as askDialog } from '@tauri-apps/plugin-dialog';
         import { updateCheckDialog } from './updateCheckDialog.ts';
+        import { createOwnWriteTracker } from './ownWrites.ts';
+        import { visualRowsBeforeOffset } from './editorWrapEstimate.ts';
 import { compareVersions, isInstallableFromGitHub, parseVersion, selectLatestUpdateTag } from './update.js';
         import {
             createInstallProgressState,
@@ -389,6 +391,9 @@ let claudeWorkspaceFilePath = null;
         let recoveryTimer = null;
         let autosaveInFlight = false;
         let pendingExternalFile = null;
+        // Content Lumina itself wrote to the open file, so watcher/poll echoes of
+        // our own saves (which can arrive after more typing) aren't conflicts.
+        const ownWrites = createOwnWriteTracker();
         let pendingRecoverySnapshot = null;
         let pendingReloadFile = null;
         let documentAlertMode = null;
@@ -866,9 +871,12 @@ const maxRecentFilePaths = 10;
          * Scroll handlers only note intent. Heavy re-window runs after idle
          * (VS Code: scroll sync is cheap; content updates are separate).
          */
-        function noteWindowedScrollFocus(focusLine, source = 'editor') {
+        function noteWindowedScrollFocus(focusLine, source = 'editor', { explicitJump = false } = {}) {
             if (previewWindow.mode === 'full') return false;
-            if (performance.now() < previewScrollQuietUntil) return false;
+            // The quiet period ignores echoes of programmatic scroll restores. An
+            // explicit jump (find, outline) is real intent and must re-window,
+            // or the preview sits on a placeholder spacer.
+            if (!explicitJump && performance.now() < previewScrollQuietUntil) return false;
             if (!Number.isFinite(focusLine)) return false;
             const roundedFocus = Math.max(0, Math.round(focusLine));
             if (!shouldRefreshWindow(previewWindow, roundedFocus, source)) return false;
@@ -898,10 +906,13 @@ const maxRecentFilePaths = 10;
 
         function armWindowedPreviewIdle() {
             clearTimeout(previewWindowIdleTimer);
+            // Fire after any scroll-restore quiet period too: the idle flush
+            // refuses to run inside it, and nothing would re-arm the timer.
+            const quietRemaining = Math.max(0, previewScrollQuietUntil - performance.now());
             previewWindowIdleTimer = setTimeout(() => {
                 previewWindowIdleTimer = null;
                 flushWindowedPreviewIdle();
-            }, PREVIEW_WINDOW_IDLE_MS);
+            }, Math.max(PREVIEW_WINDOW_IDLE_MS, Math.ceil(quietRemaining) + 16));
         }
 
         function flushWindowedPreviewIdle() {
@@ -1610,9 +1621,12 @@ function applyExternalFileUpdate(file) {
     if (!file || !currentFilePath || file.path !== currentFilePath) return;
     // Skip echoes of our own save (content already matches the editor).
     if (file.content === editor.value) {
-        currentFileMtime = file.modifiedMs ?? currentFileMtime;
+        currentFileMtime = Math.max(currentFileMtime, file.modifiedMs ?? 0);
         return;
     }
+    // Also skip reports of what we wrote or loaded ourselves, even if the user
+    // has typed more since: that's not an external change.
+    if (ownWrites.isOwnWrite(file, currentFileMtime, lastPersistedContent)) return;
     if (shouldBlockExternalReload(isDocumentDirty(), file.content, editor.value)) {
         pendingExternalFile = file;
         showDocumentAlertBanner('disk-changed', file);
@@ -1711,14 +1725,25 @@ function scheduleRecoverySnapshot() {
     }, recoveryDebounceMs);
 }
 
+// Write the open document's buffer, remembering the content first so the
+// watcher event for this write is recognised as ours.
+function writeOpenDocument(path, content) {
+    const settle = ownWrites.begin(content);
+    return invoke('write_document', { path, content }).finally(settle);
+}
+
 async function performAutosave({ silent = true } = {}) {
     if (!currentFilePath || !isDocumentDirty() || autosaveInFlight) return;
+    // Another program changed the file and the user hasn't chosen yet: don't
+    // silently overwrite their change. The recovery snapshot still protects
+    // the editor buffer.
+    if (documentAlertMode === 'disk-changed') {
+        void writeRecoverySnapshot();
+        return;
+    }
     autosaveInFlight = true;
     try {
-        const file = await invoke('write_document', {
-            path: currentFilePath,
-            content: editor.value
-        });
+        const file = await writeOpenDocument(currentFilePath, editor.value);
         currentFilePath = file.path;
         currentFileMtime = file.modifiedMs ?? currentFileMtime;
         markDocumentPersisted(editor.value);
@@ -1839,7 +1864,7 @@ function showDocumentAlertBanner(mode, payload) {
         const label = basename(payload?.path || currentFilePath || 'this file');
         showDocumentConflictBanner({
             mode,
-            message: `Another program saved changes to "${label}". Compare your unsaved edits with the on-disk file before choosing.`,
+            message: `Another program saved changes to "${label}". Autosave is paused until you choose; saving keeps your edits.`,
             leftContent: editor.value,
             rightContent: payload.content,
             payload
@@ -2519,6 +2544,22 @@ async function openRecentFile(recentIndex = null) {
 
         // Pixel offset of a source character index in the editor viewport, accounting
         // for soft-wrapped visual rows (hard newline count alone is not enough).
+        // Characters per visual row in the editor (Fira Code is monospace).
+        function editorWrapColumns() {
+            const style = getComputedStyle(editor);
+            const contentWidth = editor.clientWidth
+                - (parseFloat(style.paddingLeft) || 0)
+                - (parseFloat(style.paddingRight) || 0);
+            const probe = document.createElement('span');
+            probe.textContent = 'x'.repeat(100);
+            editorScrollMeasure.replaceChildren(probe);
+            const charWidth = probe.getBoundingClientRect().width / 100;
+            editorScrollMeasure.replaceChildren();
+            markEditorVisualLineMapDirty();
+            if (!(charWidth > 0) || !(contentWidth > 0)) return 80;
+            return Math.max(1, Math.floor(contentWidth / charWidth));
+        }
+
         function measureEditorOffsetTop(offset) {
             const end = perf.startSpan('editor.measure_offset', {
                 offset,
@@ -2535,12 +2576,11 @@ async function openRecentFile(recentIndex = null) {
                     Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
                         ? parsedLineHeight
                         : PREVIEW_WINDOW_LINE_HEIGHT_PX;
-                let line = 0;
-                for (let i = 0; i < clamped; i += 1) {
-                    if (value[i] === '\n') line += 1;
-                }
+                // Wrap-aware row estimate: prose paragraphs are single long
+                // lines, so counting newlines alone lands far above the target.
+                const rows = visualRowsBeforeOffset(value, clamped, editorWrapColumns());
                 end({ approximated: true });
-                return line * lineHeight;
+                return rows * lineHeight;
             }
 
             const paddingTop = parseFloat(getComputedStyle(editor).paddingTop) || 0;
@@ -2752,14 +2792,12 @@ async function openRecentFile(recentIndex = null) {
                 return;
             }
             try {
-                const file = await invoke('write_document', {
-                    path: currentFilePath,
-                    content: editor.value
-                });
+                const file = await writeOpenDocument(currentFilePath, editor.value);
                 const pathChanged = currentFilePath !== file.path;
                 currentFilePath = file.path;
                 currentFileMtime = file.modifiedMs ?? currentFileMtime;
                 markDocumentPersisted(editor.value);
+                if (documentAlertMode === 'disk-changed') hideDocumentAlertBanner();
                 setFilenameLabel(`Editing: ${file.path}`, file.path);
                 setUpdateStatus('Saved.');
                 await deleteRecoveryForCurrentFile();
@@ -2781,7 +2819,7 @@ async function openRecentFile(recentIndex = null) {
                     ]
                 });
                 if (!path) return;
-                const file = await invoke('write_document', { path, content: editor.value });
+                const file = await writeOpenDocument(path, editor.value);
                 currentFilePath = file.path;
                 currentFileMtime = file.modifiedMs ?? 0;
                 markDocumentPersisted(editor.value);
@@ -4390,10 +4428,7 @@ async function dispatchAgentMessage(message, { fromQueue = false } = {}) {
     updateAgentBusyUI();
     if (currentFilePath) {
         try {
-            const savedFile = await invoke('write_document', {
-                path: currentFilePath,
-                content: editor.value
-            });
+            const savedFile = await writeOpenDocument(currentFilePath, editor.value);
             currentFileMtime = savedFile.modifiedMs ?? currentFileMtime;
             startFileWatcher(currentFilePath, currentFileMtime);
         } catch (_) {
@@ -4890,10 +4925,7 @@ async function replaceSelectionFromClipboard() {
                 // open in the editor. Persist the buffer first so it reads the
                 // latest content, and keep the watcher live for write-back.
                 if (currentFilePath) {
-                    const savedFile = await invoke('write_document', {
-                        path: currentFilePath,
-                        content: editor.value
-                    });
+                    const savedFile = await writeOpenDocument(currentFilePath, editor.value);
                     currentFileMtime = savedFile.modifiedMs ?? currentFileMtime;
                     startArgs.openFilePath = currentFilePath;
                     startFileWatcher(currentFilePath, currentFileMtime);
@@ -4903,10 +4935,7 @@ async function replaceSelectionFromClipboard() {
                 setUpdateStatus(`Claude can read and edit files in ${directory}.`);
                 // Persist the buffer first so Claude reads the latest content, then
                 // keep the watcher live so its on-disk edits flow back to the editor.
-                const savedFile = await invoke('write_document', {
-                    path: currentFilePath,
-                    content: editor.value
-                });
+                const savedFile = await writeOpenDocument(currentFilePath, editor.value);
                 currentFileMtime = savedFile.modifiedMs ?? currentFileMtime;
                 startArgs.filePath = currentFilePath;
                 startArgs.cwd = currentFileDirectory();
@@ -6173,9 +6202,22 @@ async function reloadCurrentFile() {
 }
 
 
+// For a disk conflict the safe choice (keep the user's edits) is the primary
+// button, so a reflexive click never discards work.
+function keepEditsOverDiskChange() {
+    if (pendingExternalFile?.modifiedMs) {
+        currentFileMtime = pendingExternalFile.modifiedMs;
+    }
+    hideDocumentAlertBanner();
+    // Autosave was paused while the conflict was open; resume so the user's
+    // version becomes the file on disk.
+    scheduleDocumentPersistence();
+    setUpdateStatus('Kept your edits; they will overwrite the on-disk version.');
+}
+
 documentAlertPrimaryBtn?.addEventListener('click', () => {
     if (documentAlertMode === 'disk-changed') {
-        void applyPendingExternalFile();
+        keepEditsOverDiskChange();
         return;
     }
     if (documentAlertMode === 'recovery') {
@@ -6189,11 +6231,7 @@ documentAlertPrimaryBtn?.addEventListener('click', () => {
 
 documentAlertSecondaryBtn?.addEventListener('click', () => {
     if (documentAlertMode === 'disk-changed') {
-        if (pendingExternalFile?.modifiedMs) {
-            currentFileMtime = pendingExternalFile.modifiedMs;
-        }
-        hideDocumentAlertBanner();
-        setUpdateStatus('Kept your in-editor changes.');
+        void applyPendingExternalFile();
         return;
     }
     if (documentAlertMode === 'recovery') {
@@ -6207,8 +6245,9 @@ documentAlertSecondaryBtn?.addEventListener('click', () => {
 });
 
 documentAlertDismissBtn?.addEventListener('click', () => {
-    if (documentAlertMode === 'disk-changed' && pendingExternalFile?.modifiedMs) {
-        currentFileMtime = pendingExternalFile.modifiedMs;
+    if (documentAlertMode === 'disk-changed') {
+        keepEditsOverDiskChange();
+        return;
     }
     hideDocumentAlertBanner();
 });
@@ -6696,9 +6735,15 @@ document.addEventListener('click', (event) => {
         }
 
         function updateFindActiveVisual(hasMatches) {
+            // The textarea text only goes transparent when the highlight mirror
+            // is drawn behind it; large documents skip the mirror, so they'd
+            // otherwise show a blank editor.
             editorInputWrap?.classList.toggle(
                 'find-active',
-                findBarVisible && Boolean(findNeedle()) && hasMatches
+                findBarVisible
+                    && Boolean(findNeedle())
+                    && hasMatches
+                    && shouldUseHeavyFindHighlights(editor.value.length)
             );
         }
 
@@ -6980,7 +7025,10 @@ document.addEventListener('click', (event) => {
             const maxScroll = Math.max(0, editor.scrollHeight - editor.clientHeight);
             editor.scrollTop = Math.min(maxScroll, Math.max(0, targetTop));
             syncHighlightLayerScroll();
-            if (syncPreview) syncPreviewScrollToEditor(start);
+            if (syncPreview) {
+                syncPreviewScrollToEditor(start);
+                noteWindowedScrollFocus(sourceLineAtOffset(start), 'editor', { explicitJump: true });
+            }
         }
 
         function revealMatchAtCursor({ focusEditor } = {}) {

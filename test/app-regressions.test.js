@@ -305,6 +305,14 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   assert.match(main, /function updateFindActiveVisual/);
   assert.match(main, /find-active/);
   assert.match(css, /\.editor-input-wrap\.find-active #editor/);
+  // Large docs skip the highlight mirror, so the textarea text must not go
+  // transparent for them (it left the editor blank during find).
+  assert.match(main, /hasMatches\s*&& shouldUseHeavyFindHighlights\(editor\.value\.length\)/);
+  assert.match(css, /find-active:has\(\.editor-highlight-layer:empty\)/);
+  // Large-doc offset estimates account for soft wrap, and find jumps re-window
+  // the preview instead of leaving it on a placeholder spacer.
+  assert.match(main, /visualRowsBeforeOffset\(/);
+  assert.match(main, /explicitJump: true/);
   assert.match(css, /preview-find-match/);
   assert.match(main, /function toggleFindOption/);
   assert.match(main, /find-opt-case/);

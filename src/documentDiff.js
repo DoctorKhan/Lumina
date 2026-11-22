@@ -4,10 +4,15 @@ export function splitDocumentLines(text) {
     return String(text ?? '').replace(/\r\n/g, '\n').split('\n');
 }
 
+// The LCS table is O(n·m) in time and memory. Beyond this many cells we fall
+// back to a coarse diff (changed middle block removed, then added) rather than
+// freezing the UI on a large document.
+const MAX_LCS_CELLS = 2_000_000;
+
 function buildLcsTable(oldLines, newLines) {
     const rows = oldLines.length + 1;
     const cols = newLines.length + 1;
-    const table = Array.from({ length: rows }, () => Array(cols).fill(0));
+    const table = Array.from({ length: rows }, () => new Uint32Array(cols));
 
     for (let i = 1; i < rows; i += 1) {
         for (let j = 1; j < cols; j += 1) {
@@ -21,42 +26,75 @@ function buildLcsTable(oldLines, newLines) {
     return table;
 }
 
-/** Returns grouped line operations: equal, add, del. */
-export function computeLineDiffOps(oldText, newText) {
-    const oldLines = splitDocumentLines(oldText);
-    const newLines = splitDocumentLines(newText);
+function pushOp(ops, type, lines) {
+    if (!lines.length) return;
+    const last = ops[ops.length - 1];
+    if (last && last.type === type) {
+        last.lines.push(...lines);
+        return;
+    }
+    ops.push({ type, lines: [...lines] });
+}
+
+function diffMiddle(oldLines, newLines, { maxCells = MAX_LCS_CELLS } = {}) {
+    if ((oldLines.length + 1) * (newLines.length + 1) > maxCells) {
+        const ops = [];
+        pushOp(ops, 'del', oldLines);
+        pushOp(ops, 'add', newLines);
+        return ops;
+    }
     const table = buildLcsTable(oldLines, newLines);
-    const ops = [];
+    const reversed = [];
     let i = oldLines.length;
     let j = newLines.length;
-
-    const pushOp = (type, line) => {
-        const last = ops[ops.length - 1];
-        if (last && last.type === type) {
-            last.lines.push(line);
-            return;
-        }
-        ops.push({ type, lines: [line] });
-    };
-
     while (i > 0 || j > 0) {
         if (i > 0 && j > 0 && oldLines[i - 1] === newLines[j - 1]) {
-            pushOp('equal', oldLines[i - 1]);
+            pushOp(reversed, 'equal', [oldLines[i - 1]]);
             i -= 1;
             j -= 1;
         } else if (j > 0 && (i === 0 || table[i][j - 1] >= table[i - 1][j])) {
-            pushOp('add', newLines[j - 1]);
+            pushOp(reversed, 'add', [newLines[j - 1]]);
             j -= 1;
-        } else if (i > 0) {
-            pushOp('del', oldLines[i - 1]);
+        } else {
+            pushOp(reversed, 'del', [oldLines[i - 1]]);
             i -= 1;
         }
     }
+    reversed.reverse();
+    for (const op of reversed) op.lines.reverse();
+    return reversed;
+}
 
-    ops.reverse();
-    for (const op of ops) {
-        op.lines.reverse();
+/**
+ * Returns grouped line operations: equal, add, del. Shared leading and
+ * trailing lines are stripped before the LCS so typical localized edits stay
+ * cheap even in long documents.
+ */
+export function computeLineDiffOps(oldText, newText, options = {}) {
+    const oldLines = splitDocumentLines(oldText);
+    const newLines = splitDocumentLines(newText);
+    let prefix = 0;
+    const maxPrefix = Math.min(oldLines.length, newLines.length);
+    while (prefix < maxPrefix && oldLines[prefix] === newLines[prefix]) prefix += 1;
+    let suffix = 0;
+    const maxSuffix = maxPrefix - prefix;
+    while (
+        suffix < maxSuffix
+        && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+    ) {
+        suffix += 1;
     }
+
+    const ops = [];
+    pushOp(ops, 'equal', oldLines.slice(0, prefix));
+    for (const op of diffMiddle(
+        oldLines.slice(prefix, oldLines.length - suffix),
+        newLines.slice(prefix, newLines.length - suffix),
+        options
+    )) {
+        pushOp(ops, op.type, op.lines);
+    }
+    pushOp(ops, 'equal', oldLines.slice(oldLines.length - suffix));
     return ops;
 }
 
@@ -147,8 +185,8 @@ export function describeConflictAction(mode) {
         case 'disk-changed':
             return {
                 title: 'File changed on disk',
-                primaryLabel: 'Use disk version',
-                secondaryLabel: 'Keep my edits',
+                primaryLabel: 'Keep my edits',
+                secondaryLabel: 'Use disk version',
                 leftLabel: 'Your edits',
                 rightLabel: 'On disk'
             };

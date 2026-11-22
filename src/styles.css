@@ -840,6 +840,13 @@ body {
     caret-color: #d9e2ef;
 }
 
+/* Safety net: never hide the textarea text if the mirror layer is empty. */
+.editor-input-wrap.find-active:has(.editor-highlight-layer:empty) #editor,
+.editor-input-wrap.find-active:has(.editor-highlight-layer:empty) #editor::selection {
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+}
+
 .editor-input-wrap.find-active #editor::selection {
     background: rgba(249, 115, 22, 0.55);
     color: transparent;
