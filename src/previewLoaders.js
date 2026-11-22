@@ -115,11 +115,7 @@ const MERMAID_INIT = {
     }
 };
 
-export async function renderMermaidInPreview(preview) {
-    const blocks = preview.querySelectorAll('pre.mermaid');
-    if (blocks.length === 0) {
-        return;
-    }
+async function ensureMermaid() {
     if (!mermaidApi) {
         mermaidApi = (await import('mermaid')).default;
         mermaidApi.initialize(MERMAID_INIT);
@@ -139,11 +135,22 @@ export async function renderMermaidInPreview(preview) {
     if (document.fonts?.ready) {
         await document.fonts.ready;
     }
-    for (const block of blocks) {
+    return mermaidApi;
+}
+
+// Mermaid renders share global state, so run them one at a time.
+let mermaidQueue = Promise.resolve();
+
+function renderMermaidBlock(block) {
+    mermaidQueue = mermaidQueue.then(async () => {
+        // The preview may have been re-rendered since this block was queued.
+        if (!block.isConnected || !block.matches('pre.mermaid')) return;
+        const api = await ensureMermaid();
+        if (!block.isConnected) return;
         const source = block.textContent || '';
         const id = `mermaid-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         try {
-            const { svg } = await mermaidApi.render(id, source);
+            const { svg } = await api.render(id, source);
             const wrapper = document.createElement('div');
             wrapper.className = 'mermaid';
             wrapper.innerHTML = sanitizePreviewHtml(svg);
@@ -154,5 +161,50 @@ export async function renderMermaidInPreview(preview) {
             fallback.textContent = `Mermaid render error:\n${error?.message || String(error)}`;
             block.replaceWith(fallback);
         }
+    });
+    return mermaidQueue;
+}
+
+/** Per-container IntersectionObserver for diagrams not rendered yet. */
+const lazyMermaidObservers = new WeakMap();
+
+/**
+ * Render Mermaid diagrams in `preview`. With `lazyRoot` (the scrolling
+ * element), diagrams render when they come within about a screen of view,
+ * the way browsers lazy-load images, so long documents don't render every
+ * diagram up front. `onRendered` runs after each lazy diagram lands, since
+ * the layout changed. Without `lazyRoot`, everything renders now.
+ */
+export async function renderMermaidInPreview(preview, { lazyRoot = null, onRendered = null } = {}) {
+    lazyMermaidObservers.get(preview)?.disconnect();
+    lazyMermaidObservers.delete(preview);
+    const blocks = [...preview.querySelectorAll('pre.mermaid')];
+    if (blocks.length === 0) {
+        return;
+    }
+    if (!lazyRoot || typeof IntersectionObserver === 'undefined') {
+        for (const block of blocks) await renderMermaidBlock(block);
+        return;
+    }
+    const observer = new IntersectionObserver(
+        (entries) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                observer.unobserve(entry.target);
+                void renderMermaidBlock(entry.target).then(() => onRendered?.());
+            }
+        },
+        { root: lazyRoot, rootMargin: '100% 0px' }
+    );
+    lazyMermaidObservers.set(preview, observer);
+    blocks.forEach((block) => observer.observe(block));
+}
+
+/** Render any diagrams still waiting to scroll into view (before export/copy). */
+export async function flushPendingMermaid(preview) {
+    lazyMermaidObservers.get(preview)?.disconnect();
+    lazyMermaidObservers.delete(preview);
+    for (const block of preview.querySelectorAll('pre.mermaid')) {
+        await renderMermaidBlock(block);
     }
 }

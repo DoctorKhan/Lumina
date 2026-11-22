@@ -39,7 +39,8 @@ import {
             applyKatexToPreview,
             highlightCodeBlocksIn,
             marked,
-            renderMermaidInPreview
+            renderMermaidInPreview,
+            flushPendingMermaid
         } from './previewLoaders.js';
         import {
             countElementTokens,
@@ -95,36 +96,23 @@ import {
             findRefreshDebounceMsForSize,
             isLargeDocument,
             outlineRefreshDebounceMsForSize,
-            PREVIEW_WINDOW_LINE_HEIGHT_PX,
-            PREVIEW_WINDOW_IDLE_MS,
-            PREVIEW_SCROLL_RESTORE_QUIET_MS,
+            DEFAULT_LINE_HEIGHT_PX,
             previewInputDebounceMsForSize,
-            selectPreviewTokenWindow,
             shouldUseHeavyFindHighlights
         } from './largeDocument.js';
         import {
             collectDocumentHeadings
         } from './documentOutline.js';
         import {
-            estimateFocusLineFromSpacers,
             initialOutlineState,
             outlinePaneReduce,
-            resolveOutlineViewportLine,
-            resolvePreviewScrollFocusLine
+            resolveOutlineViewportLine
         } from './outlineViewport.js';
-        import {
-            initialPreviewWindow,
-            previewWindowReduce,
-            resolvePreviewFocusLine,
-            shouldRefreshWindow,
-            shouldScheduleIdleRewindow
-        } from './previewWindowState.js';
         import {
             initialScrollSync,
             previewLineForTop as previewLineForTopFromMap,
             previewTopForLine as previewTopForLineFromMap,
-            scrollSyncReduce,
-            shouldIgnorePreviewScroll
+            scrollSyncReduce
         } from './scrollSync.js';
         import { createEditorPerfLog, PERF_STORAGE_KEY } from './editorPerf.js';
         import { Terminal } from '@xterm/xterm';
@@ -524,8 +512,6 @@ const maxRecentFilePaths = 10;
                 chars: editor.value.length,
                 gen: editorEditGeneration
             });
-            clearPreviewFocusOverride();
-            previewWindowScrollAnchorLine = null;
             scheduleEditorMetrics();
             scheduleEditorHistory();
             refreshFindHighlights({ source: 'editor-input' });
@@ -636,22 +622,8 @@ const maxRecentFilePaths = 10;
         let lastInputRenderedSource = null;
         const previewInputIdleTimeoutMs = 1000;
         let editorMetricsTimer = null;
-        let previewWindowIdleTimer = null;
         let outlineRefreshTimer = null;
-        let previewWindow = initialPreviewWindow();
         let scrollSync = initialScrollSync();
-        /** When set, the next windowed render restores preview scroll to this source line. */
-        let previewWindowScrollAnchorLine = null;
-        /**
-         * True while an outline/find jump is re-windowing preview. Prevents the
-         * editor scroll listener from clearing the anchor or syncing preview
-         * against a stale slice before updatePreview() finishes.
-         */
-        let previewScrollAnchorLocked = false;
-        /** performance.now() until which scroll must not arm idle re-windows. */
-        let previewScrollQuietUntil = 0;
-        /** Last scroll source that armed the idle re-window ('editor' | 'preview'). */
-        let previewWindowIdleSource = 'editor';
         const outlineVisibleKey = 'lumina-outline-visible';
         let outlineState = initialOutlineState({
             visible: localStorage.getItem(outlineVisibleKey) === 'true'
@@ -769,9 +741,7 @@ const maxRecentFilePaths = 10;
         function updateEditorMetrics() {
             const rawValue = editor.value;
             const wordCount = countWords(rawValue);
-            const large = isLargeDocument(rawValue.length);
-            const suffix = large ? ' · windowed preview' : '';
-            charCount.textContent = `${rawValue.length} chars • ${wordCount} words${suffix}`;
+            charCount.textContent = `${rawValue.length} chars • ${wordCount} words`;
         }
 
         function scrollEditorToOffset(offset) {
@@ -781,34 +751,7 @@ const maxRecentFilePaths = 10;
             });
             editor.focus();
             editor.setSelectionRange(offset, offset);
-            const largeDocument = isLargeDocument(editor.value.length);
-            // Windowed preview must re-render before scroll sync; syncing against
-            // the old slice clamps to the first visible section.
-            scrollEditorMatchIntoView(offset, offset, { syncPreview: !largeDocument });
-            if (largeDocument) {
-                const jumpLine = Math.max(
-                    0,
-                    editor.value.slice(0, offset).split('\n').length - 1
-                );
-                previewWindow = previewWindowReduce(previewWindow, {
-                    type: 'SetFocusOverride',
-                    focusLine: jumpLine
-                });
-                previewScrollAnchorLocked = true;
-                previewWindowScrollAnchorLine = jumpLine;
-                void updatePreview().finally(() => {
-                    previewScrollAnchorLocked = false;
-                    end({
-                        detail: `jumpLine=${jumpLine} windowed`,
-                        // Non-null here means the anchor was never consumed by
-                        // restorePreviewScrollToAnchorLine (e.g. find-highlight
-                        // branch took over), so the preview never actually scrolled.
-                        skipped: previewWindowScrollAnchorLine != null
-                    });
-                });
-                return;
-            }
-            syncPreviewScrollToEditor(offset);
+            scrollEditorMatchIntoView(offset, offset);
             end({ detail: 'sync' });
         }
 
@@ -851,173 +794,11 @@ const maxRecentFilePaths = 10;
             void openPreviewDocumentLink(event, link);
         });
 
-        function clearPreviewWindowState() {
-            previewWindow = previewWindowReduce(previewWindow, { type: 'Cleared' });
-        }
-
-        function previewFocusLine() {
-            return resolvePreviewFocusLine(previewWindow, getEditorAnchorLine());
-        }
-
-        function clearPreviewFocusOverride() {
-            if (previewWindow.focusOverride == null) return;
-            previewWindow = previewWindowReduce(previewWindow, {
-                type: 'SetFocusOverride',
-                focusLine: null
-            });
-        }
-
-        /**
-         * Scroll handlers only note intent. Heavy re-window runs after idle
-         * (VS Code: scroll sync is cheap; content updates are separate).
-         */
-        function noteWindowedScrollFocus(focusLine, source = 'editor', { explicitJump = false } = {}) {
-            if (previewWindow.mode === 'full') return false;
-            // The quiet period ignores echoes of programmatic scroll restores. An
-            // explicit jump (find, outline) is real intent and must re-window,
-            // or the preview sits on a placeholder spacer.
-            if (!explicitJump && performance.now() < previewScrollQuietUntil) return false;
-            if (!Number.isFinite(focusLine)) return false;
-            const roundedFocus = Math.max(0, Math.round(focusLine));
-            if (!shouldRefreshWindow(previewWindow, roundedFocus, source)) return false;
-
-            previewWindow = previewWindowReduce(previewWindow, {
-                type: 'FocusNearEdge',
-                focusLine: roundedFocus,
-                inputRenderPending: false,
-                policy: source
-            });
-            if (source === 'preview') {
-                previewWindow = previewWindowReduce(previewWindow, {
-                    type: 'SetFocusOverride',
-                    focusLine: roundedFocus
-                });
-                previewWindowScrollAnchorLine = roundedFocus;
-            } else {
-                clearPreviewFocusOverride();
-                if (!previewScrollAnchorLocked) {
-                    previewWindowScrollAnchorLine = null;
-                }
-            }
-            previewWindowIdleSource = source;
-            armWindowedPreviewIdle();
-            return true;
-        }
-
-        function armWindowedPreviewIdle() {
-            clearTimeout(previewWindowIdleTimer);
-            // Fire after any scroll-restore quiet period too: the idle flush
-            // refuses to run inside it, and nothing would re-arm the timer.
-            const quietRemaining = Math.max(0, previewScrollQuietUntil - performance.now());
-            previewWindowIdleTimer = setTimeout(() => {
-                previewWindowIdleTimer = null;
-                flushWindowedPreviewIdle();
-            }, Math.max(PREVIEW_WINDOW_IDLE_MS, Math.ceil(quietRemaining) + 16));
-        }
-
-        function flushWindowedPreviewIdle() {
-            const focusLine =
-                previewWindow.pendingFocusLine != null
-                    ? previewWindow.pendingFocusLine
-                    : previewFocusLine();
-            const needsRefresh =
-                previewWindow.mode === 'refreshQueued' ||
-                shouldRefreshWindow(previewWindow, focusLine, previewWindowIdleSource);
-            const scheduled = shouldScheduleIdleRewindow({
-                quietUntil: previewScrollQuietUntil,
-                now: performance.now(),
-                needsRefresh,
-                pipelineBusy: previewPipelineBusy,
-                inputRenderPending:
-                    previewInputDebounceTimer != null || previewInputIdleHandle != null
-            });
-            perf.record('preview.window.idle_flush', {
-                detail: `source=${previewWindowIdleSource} focusLine=${focusLine} needsRefresh=${needsRefresh} scheduled=${scheduled} mode=${previewWindow.mode}`,
-                skipped: !scheduled
-            });
-            if (!scheduled) {
-                return false;
-            }
-            if (previewWindowIdleSource === 'preview' && focusLine != null) {
-                previewWindowScrollAnchorLine = Math.max(0, Math.round(focusLine));
-                previewWindow = previewWindowReduce(previewWindow, {
-                    type: 'SetFocusOverride',
-                    focusLine: previewWindowScrollAnchorLine
-                });
-            }
-            void updatePreview();
-            return true;
-        }
-
-        function estimateFocusLineFromPreviewScroll() {
-            if (previewWindow.mode === 'full') return null;
-            const topSpacer = preview.querySelector('.preview-window-spacer-top');
-            const bottomSpacer = preview.querySelector('.preview-window-spacer-bottom');
-            return estimateFocusLineFromSpacers({
-                scrollTop: preview.scrollTop,
-                clientHeight: preview.clientHeight,
-                topSpacer: topSpacer
-                    ? { offsetTop: topSpacer.offsetTop, offsetHeight: topSpacer.offsetHeight }
-                    : null,
-                bottomSpacer: bottomSpacer
-                    ? {
-                          offsetTop: bottomSpacer.offsetTop,
-                          offsetHeight: bottomSpacer.offsetHeight
-                      }
-                    : null,
-                windowStartLine: previewWindow.startLine,
-                windowEndLine: previewWindow.endLine,
-                lineHeightPx: PREVIEW_WINDOW_LINE_HEIGHT_PX
-            });
-        }
-
-        function getPreviewScrollFocusLine() {
-            if (previewWindow.mode === 'full') return null;
-            return resolvePreviewScrollFocusLine({
-                spacerEstimate: estimateFocusLineFromPreviewScroll(),
-                previewLineFromMap: previewLineMap.length
-                    ? previewLineForTop(preview.scrollTop)
-                    : null
-            });
-        }
-
-        function restorePreviewScrollToAnchorLine(anchorLine) {
-            if (anchorLine == null || !Number.isFinite(anchorLine)) return false;
-            const targetTop = previewTopForLine(anchorLine);
-            if (targetTop == null) {
-                perf.record('preview.scroll.restore', {
-                    detail: `anchorLine=${anchorLine} mapLen=${previewLineMap.length}`,
-                    skipped: true
-                });
-                return false;
-            }
-            const maxScroll = Math.max(0, preview.scrollHeight - preview.clientHeight);
-            previewScrollQuietUntil = performance.now() + PREVIEW_SCROLL_RESTORE_QUIET_MS;
-            clearTimeout(previewWindowIdleTimer);
-            previewWindowIdleTimer = null;
-            scrollSync = scrollSyncReduce(scrollSync, { type: 'SyncFromEditorApplied' });
-            try {
-                preview.scrollTop = Math.max(0, Math.min(targetTop, maxScroll));
-            } finally {
-                requestAnimationFrame(() => {
-                    scrollSync = scrollSyncReduce(scrollSync, { type: 'ReleaseOwner' });
-                });
-            }
-            perf.record('preview.scroll.restore', {
-                detail: `anchorLine=${anchorLine} targetTop=${targetTop.toFixed(0)} mapLen=${previewLineMap.length}`
-            });
-            return true;
-        }
-
         function getOutlineViewportLine() {
-            const spacerEstimate =
-                previewWindow.mode !== 'full' ? estimateFocusLineFromPreviewScroll() : null;
             const fromPreview = previewLineMap.length
                 ? previewLineForTop(preview.scrollTop)
                 : null;
             return resolveOutlineViewportLine({
-                windowed: previewWindow.mode !== 'full',
-                spacerEstimate,
                 previewLineFromMap: fromPreview,
                 editorAnchorLine: getEditorAnchorLine()
             });
@@ -1381,10 +1162,6 @@ const maxRecentFilePaths = 10;
             // subsequent focus() doesn't scroll the textarea to the bottom.
             editor.setSelectionRange(0, 0);
             editor.scrollTop = 0;
-            // Drop any prior file's window focus so open/reload re-windows from
-            // the top instead of a stale preview-scroll override.
-            previewWindow = previewWindowReduce(previewWindow, { type: 'Cleared' });
-            previewWindowScrollAnchorLine = null;
             setFilenameLabel(label, fullPath);
             charCount.textContent = `${content.length} chars`;
             resetEditorHistory();
@@ -2160,6 +1937,17 @@ async function openRecentFile(recentIndex = null) {
         // math-restore -> highlight/mermaid/katex. Used by the editor preview
         // and the Claude chat bubbles so both render code, diagrams, and LaTeX
         // identically.
+        // Lazy diagrams change the preview's layout after the render returns;
+        // refresh the scroll-sync line map once per frame when they land.
+        let previewLayoutRefreshFrame = null;
+        function schedulePreviewLayoutRefresh() {
+            if (previewLayoutRefreshFrame != null) return;
+            previewLayoutRefreshFrame = requestAnimationFrame(() => {
+                previewLayoutRefreshFrame = null;
+                rebuildPreviewLineMap();
+            });
+        }
+
         async function renderMarkdownInto(element, markdownText) {
             const { metadata, body } = splitYamlFrontmatter(markdownText || "");
             const normalizedValue = normalizeEscapedLatexDelimiters(
@@ -2175,7 +1963,12 @@ async function openRecentFile(recentIndex = null) {
             }
             element.innerHTML = sanitizePreviewHtml(html);
             await highlightCodeBlocksIn(element);
-            await renderMermaidInPreview(element);
+            await renderMermaidInPreview(
+                element,
+                element === preview
+                    ? { lazyRoot: preview, onRendered: schedulePreviewLayoutRefresh }
+                    : {}
+            );
             await applyKatexToPreview(element, normalizedValue);
             restoreLiteralDollars(element);
         }
@@ -2208,7 +2001,6 @@ async function openRecentFile(recentIndex = null) {
         // active find overlay) declines the fast path.
         async function tryIncrementalPreviewRender(normalizedValue) {
             if (
-                isLargeDocument(editor.value.length) ||
                 prevPreviewTokens == null ||
                 prevPreviewNormalized == null ||
                 findBarVisible ||
@@ -2275,56 +2067,6 @@ async function openRecentFile(recentIndex = null) {
             return true;
         }
 
-        function appendPreviewWindowSpacer(parent, { position, lines }) {
-            const spacer = document.createElement('div');
-            spacer.className = `preview-window-spacer preview-window-spacer-${position}`;
-            spacer.setAttribute('aria-hidden', 'true');
-            spacer.style.minHeight = `${lines * PREVIEW_WINDOW_LINE_HEIGHT_PX}px`;
-            spacer.textContent = `… ${lines.toLocaleString()} lines ${position === 'top' ? 'above' : 'below'} · scroll to load`;
-            parent.appendChild(spacer);
-            return spacer;
-        }
-
-        async function renderWindowedPreview(normalizedValue, sourceTokens) {
-            const focusLine = previewFocusLine();
-            const window = selectPreviewTokenWindow(sourceTokens, focusLine);
-            previewWindow = previewWindowReduce(previewWindow, {
-                type: 'RenderedWindow',
-                window
-            });
-            perf.record('preview.window.render', {
-                detail: `focusLine=${focusLine} start=${previewWindow.startLine} end=${previewWindow.endLine} linesBefore=${window.linesBefore} linesAfter=${window.linesAfter}`
-            });
-
-            const fragment = document.createDocumentFragment();
-            const bodyHost = document.createElement('div');
-            bodyHost.className = 'preview-window-body';
-
-            if (window.linesBefore > 0) {
-                appendPreviewWindowSpacer(fragment, {
-                    position: 'top',
-                    lines: window.linesBefore
-                });
-            }
-
-            await renderMarkdownInto(bodyHost, window.markdown);
-            while (bodyHost.firstChild) {
-                fragment.appendChild(bodyHost.firstChild);
-            }
-
-            if (window.linesAfter > 0) {
-                appendPreviewWindowSpacer(fragment, {
-                    position: 'bottom',
-                    lines: window.linesAfter
-                });
-            }
-
-            preview.replaceChildren(fragment);
-            rebuildPreviewLineMap(sourceTokens);
-            prevPreviewTokens = sourceTokens;
-            prevPreviewNormalized = normalizedValue;
-        }
-
         async function executePreviewRender() {
             const end = perf.startSpan('editor.preview.render', {
                 chars: editor.value.length
@@ -2355,41 +2097,13 @@ async function openRecentFile(recentIndex = null) {
             const normalizedValue = normalizeEscapedLatexDelimiters(
                 normalizeMathBlocks(body)
             );
-            const largeDocument = isLargeDocument(rawValue.length);
             let handledIncrementally = false;
             try {
-                if (largeDocument && !metadata) {
-                    let sourceTokens;
-                    try {
-                        // Scroll-driven re-windows re-render with the same source
-                        // text over and over; re-lexing the whole document on each
-                        // one is the dominant cost once a doc has real content past
-                        // the first window. Reuse the tokens from the last render
-                        // when the text hasn't actually changed.
-                        sourceTokens =
-                            normalizedValue === prevPreviewNormalized && prevPreviewTokens
-                                ? prevPreviewTokens
-                                : marked.lexer(normalizedValue);
-                    } catch {
-                        sourceTokens = null;
-                    }
-                    if (sourceTokens) {
-                        perf.record('preview.window.lex', {
-                            detail:
-                                sourceTokens === prevPreviewTokens
-                                    ? 'cached'
-                                    : `relexed chars=${normalizedValue.length}`
-                        });
-                        await renderWindowedPreview(normalizedValue, sourceTokens);
-                        handledIncrementally = true;
-                    }
-                } else {
-                    // Frontmatter renders as a separate preview header, so skip the
-                    // token<->DOM incremental path that assumes one child per token.
-                    handledIncrementally = metadata
-                        ? false
-                        : await tryIncrementalPreviewRender(normalizedValue);
-                }
+                // Frontmatter renders as a separate preview header, so skip the
+                // token<->DOM incremental path that assumes one child per token.
+                handledIncrementally = metadata
+                    ? false
+                    : await tryIncrementalPreviewRender(normalizedValue);
             } catch {
                 handledIncrementally = false;
             }
@@ -2398,7 +2112,6 @@ async function openRecentFile(recentIndex = null) {
                 return;
             }
             if (!handledIncrementally) {
-                clearPreviewWindowState();
                 await renderMarkdownInto(preview, rawValue);
                 if (bailIfSuperseded()) {
                     end({ superseded: true, mode: 'full' });
@@ -2428,26 +2141,13 @@ async function openRecentFile(recentIndex = null) {
                 const matches = collectFindMatches();
                 const index = findMatchIndex >= 0 ? findMatchIndex : activeFindMatchIndex(matches);
                 applyPreviewFindHighlights(matches, index);
-                previewWindowScrollAnchorLine = null;
             } else {
                 clearPreviewFindHighlights();
-                const anchorLine = previewWindowScrollAnchorLine;
-                previewWindowScrollAnchorLine = null;
-                if (anchorLine != null && restorePreviewScrollToAnchorLine(anchorLine)) {
-                    // Preview-driven re-window: keep the scrolled focus line on screen
-                    // instead of yanking back to the editor caret (which is often still
-                    // outside the newly rendered slice and shows a blank spacer).
-                } else {
-                    syncPreviewScrollToEditor();
-                }
+                syncPreviewScrollToEditor();
             }
             updateOutlineActiveItem();
             end({
-                mode: handledIncrementally
-                    ? largeDocument
-                        ? 'windowed'
-                        : 'incremental'
-                    : 'full',
+                mode: handledIncrementally ? 'incremental' : 'full',
                 chars: rawValue.length
             });
         }
@@ -2481,7 +2181,7 @@ async function openRecentFile(recentIndex = null) {
             const lineHeight =
                 Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
                     ? parsedLineHeight
-                    : PREVIEW_WINDOW_LINE_HEIGHT_PX;
+                    : DEFAULT_LINE_HEIGHT_PX;
 
             // Large docs: hard-line estimate only. Building a DOM mirror and reading
             // offsetTop per line freezes the UI on pane toggles / scroll sync.
@@ -2575,7 +2275,7 @@ async function openRecentFile(recentIndex = null) {
                 const lineHeight =
                     Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
                         ? parsedLineHeight
-                        : PREVIEW_WINDOW_LINE_HEIGHT_PX;
+                        : DEFAULT_LINE_HEIGHT_PX;
                 // Wrap-aware row estimate: prose paragraphs are single long
                 // lines, so counting newlines alone lands far above the target.
                 const rows = visualRowsBeforeOffset(value, clamped, editorWrapColumns());
@@ -2657,17 +2357,9 @@ async function openRecentFile(recentIndex = null) {
             const children = preview.children;
             const previewPaddingTop = parseFloat(getComputedStyle(preview).paddingTop) || 0;
             const { metadata, body, frontmatterLineCount } = splitYamlFrontmatter(editor.value);
-            let line = previewWindow.startLine;
+            let line = 0;
             let childIndex = 0;
             let tokens;
-            const largeDocument = isLargeDocument(editor.value.length);
-
-            if (
-                largeDocument &&
-                children[childIndex]?.classList.contains('preview-window-spacer-top')
-            ) {
-                childIndex += 1;
-            }
 
             try {
                 const markdownBody = metadata
@@ -2677,13 +2369,6 @@ async function openRecentFile(recentIndex = null) {
             } catch {
                 previewLineMap = [];
                 return;
-            }
-
-            if (
-                previewWindow.mode !== 'full' &&
-                previewWindow.tokenEnd >= previewWindow.tokenStart
-            ) {
-                tokens = tokens.slice(previewWindow.tokenStart, previewWindow.tokenEnd + 1);
             }
 
             if (metadata && children[childIndex]?.classList.contains('document-frontmatter')) {
@@ -2706,7 +2391,7 @@ async function openRecentFile(recentIndex = null) {
                     if (token.type === 'space') continue;
                     const el = children[childIndex];
                     childIndex += 1;
-                    if (!el || el.classList.contains('preview-window-spacer')) break;
+                    if (!el) break;
                     // Newlines inside the block once trailing blank lines are
                     // stripped: the count of source lines the block's content
                     // actually spans.
@@ -2750,7 +2435,6 @@ async function openRecentFile(recentIndex = null) {
             const maxScroll = Math.max(0, preview.scrollHeight - preview.clientHeight);
             const targetTop = previewTopForLine(anchorLine);
 
-            previewScrollQuietUntil = performance.now() + PREVIEW_SCROLL_RESTORE_QUIET_MS;
             scrollSync = scrollSyncReduce(scrollSync, { type: 'SyncFromEditorApplied' });
             try {
                 if (targetTop == null) {
@@ -2874,6 +2558,7 @@ async function openRecentFile(recentIndex = null) {
         }
 
         async function buildExportHtml() {
+            await flushPendingMermaid(preview);
             const css = await collectInlinedCss();
             const rawName = currentFilePath ? basename(currentFilePath) : 'Untitled';
             const title = rawName.replace(/\.(md|markdown|txt)$/i, '')
@@ -2955,6 +2640,7 @@ ${preview.outerHTML}
         }
 
         async function copyToClipboard(button = null) {
+            await flushPendingMermaid(preview);
             try {
                 await navigator.clipboard.writeText(preview.innerHTML);
             } catch (_) {
@@ -6507,8 +6193,6 @@ document.addEventListener('click', (event) => {
             editor.setSelectionRange(selectionStart, selectionEnd);
             markEditorVisualLineMapDirty();
             markEditorEdited();
-            clearPreviewFocusOverride();
-            previewWindowScrollAnchorLine = null;
             scheduleEditorMetrics();
             scheduleInputPreviewRender();
             scheduleDocumentPersistence();
@@ -7025,10 +6709,7 @@ document.addEventListener('click', (event) => {
             const maxScroll = Math.max(0, editor.scrollHeight - editor.clientHeight);
             editor.scrollTop = Math.min(maxScroll, Math.max(0, targetTop));
             syncHighlightLayerScroll();
-            if (syncPreview) {
-                syncPreviewScrollToEditor(start);
-                noteWindowedScrollFocus(sourceLineAtOffset(start), 'editor', { explicitJump: true });
-            }
+            if (syncPreview) syncPreviewScrollToEditor(start);
         }
 
         function revealMatchAtCursor({ focusEditor } = {}) {
@@ -7556,13 +7237,10 @@ document.addEventListener('click', (event) => {
                 if (editorScrollSyncFrame != null) return;
                 editorScrollSyncFrame = requestAnimationFrame(() => {
                     editorScrollSyncFrame = null;
-                    // Cheap path only: never start a markdown re-window mid-scroll.
-                    // executePreviewRender() syncs after a settled idle re-window or input render.
+                    // While a render is pending the preview's line map is stale;
+                    // executePreviewRender() syncs once it lands.
                     if (previewInputDebounceTimer == null && previewInputIdleHandle == null) {
-                        if (!previewScrollAnchorLocked) {
-                            syncPreviewScrollToEditor();
-                        }
-                        noteWindowedScrollFocus(previewFocusLine(), 'editor');
+                        syncPreviewScrollToEditor();
                     }
                     updateOutlineActiveItem();
                 });
@@ -7570,23 +7248,14 @@ document.addEventListener('click', (event) => {
             { passive: true }
         );
 
-        let previewScrollWindowFrame = null;
+        let previewScrollFrame = null;
         preview.addEventListener(
             'scroll',
             () => {
-                if (previewScrollWindowFrame != null) return;
-                previewScrollWindowFrame = requestAnimationFrame(() => {
-                    previewScrollWindowFrame = null;
+                if (previewScrollFrame != null) return;
+                previewScrollFrame = requestAnimationFrame(() => {
+                    previewScrollFrame = null;
                     updateOutlineActiveItem();
-                    if (shouldIgnorePreviewScroll(scrollSync) || previewWindow.mode === 'full') {
-                        return;
-                    }
-                    if (performance.now() < previewScrollQuietUntil) return;
-                    if (previewInputDebounceTimer != null || previewInputIdleHandle != null) return;
-                    const focusLine = getPreviewScrollFocusLine();
-                    if (focusLine == null) return;
-                    scrollSync = scrollSyncReduce(scrollSync, { type: 'PreviewScrolled' });
-                    noteWindowedScrollFocus(focusLine, 'preview');
                 });
             },
             { passive: true }

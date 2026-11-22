@@ -309,10 +309,8 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   // transparent for them (it left the editor blank during find).
   assert.match(main, /hasMatches\s*&& shouldUseHeavyFindHighlights\(editor\.value\.length\)/);
   assert.match(css, /find-active:has\(\.editor-highlight-layer:empty\)/);
-  // Large-doc offset estimates account for soft wrap, and find jumps re-window
-  // the preview instead of leaving it on a placeholder spacer.
+  // Large-doc offset estimates account for soft wrap.
   assert.match(main, /visualRowsBeforeOffset\(/);
-  assert.match(main, /explicitJump: true/);
   assert.match(css, /preview-find-match/);
   assert.match(main, /function toggleFindOption/);
   assert.match(main, /find-opt-case/);
@@ -331,30 +329,19 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   assert.match(main, /outlinePaneReduce/);
   assert.match(main, /initialOutlineState/);
   assert.match(main, /from '\.\/outlineViewport\.js'/);
-  assert.match(main, /from '\.\/previewWindowState\.js'/);
   assert.match(main, /from '\.\/scrollSync\.js'/);
   assert.match(main, /from '\.\/largeDocument\.js'/);
-  assert.match(main, /function renderWindowedPreview/);
-  assert.match(main, /preview-window-spacer/);
-  assert.match(main, /function noteWindowedScrollFocus/);
-  assert.match(main, /function armWindowedPreviewIdle/);
-  assert.match(main, /function flushWindowedPreviewIdle/);
-  assert.match(main, /shouldScheduleIdleRewindow/);
-  assert.match(main, /shouldRefreshWindow/);
-  assert.match(main, /noteWindowedScrollFocus\(previewFocusLine\(\), 'editor'\)/);
-  assert.match(main, /noteWindowedScrollFocus\(focusLine, 'preview'\)/);
-  assert.match(main, /PREVIEW_WINDOW_IDLE_MS/);
-  assert.match(main, /PREVIEW_SCROLL_RESTORE_QUIET_MS/);
-  assert.match(main, /previewScrollQuietUntil/);
+  // The preview always renders the whole document (no windowing, spacers,
+  // or idle re-window timers): scrolling is plain browser scrolling.
+  assert.ok(!fs.existsSync('src/previewWindowState.js'));
+  assert.doesNotMatch(main, /preview-window-spacer|renderWindowedPreview|noteWindowedScrollFocus/);
+  assert.doesNotMatch(main, /previewScrollQuietUntil|previewWindowScrollAnchorLine/);
   assert.match(main, /previewPipelineBusy/);
-  assert.match(main, /clearPreviewFocusOverride/);
-  assert.match(main, /function estimateFocusLineFromPreviewScroll/);
-  assert.match(main, /function getPreviewScrollFocusLine/);
-  assert.match(main, /resolvePreviewScrollFocusLine/);
-  assert.match(main, /previewWindowScrollAnchorLine/);
-  assert.match(main, /previewScrollAnchorLocked/);
-  assert.match(main, /restorePreviewScrollToAnchorLine/);
-  assert.match(main, /shouldIgnorePreviewScroll/);
+  // Mermaid diagrams render as they scroll into view; export and copy must
+  // draw any still pending first, and the line map refreshes as they land.
+  assert.match(main, /lazyRoot: preview, onRendered: schedulePreviewLayoutRefresh/);
+  assert.match(main, /async function buildExportHtml\(\) \{\s*await flushPendingMermaid\(preview\);/);
+  assert.match(main, /async function copyToClipboard\(button = null\) \{\s*await flushPendingMermaid\(preview\);/);
   const outlineClickHandler = main.match(
     /scrollEditorToOffset\(heading\.offset\);\s*([\s\S]*?)\}\);/
   );
@@ -368,14 +355,12 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   );
   assert.ok(editorScrollHandler, 'editor scroll listener must exist');
   assert.doesNotMatch(editorScrollHandler[1], /updatePreview\s*\(/);
-  assert.match(editorScrollHandler[1], /noteWindowedScrollFocus/);
-  assert.match(editorScrollHandler[1], /previewScrollAnchorLocked/);
+  assert.match(editorScrollHandler[1], /syncPreviewScrollToEditor\(\)/);
   const previewScrollHandler = main.match(
     /preview\.addEventListener\(\s*['"]scroll['"],\s*\(\)\s*=>\s*\{([\s\S]*?)\},\s*\{\s*passive:\s*true\s*\}\s*\)/
   );
   assert.ok(previewScrollHandler, 'preview scroll listener must exist');
   assert.doesNotMatch(previewScrollHandler[1], /updatePreview\s*\(/);
-  assert.match(previewScrollHandler[1], /noteWindowedScrollFocus/);
   assert.match(main, /function scheduleFindRefresh/);
   assert.match(main, /findRefreshDebounceMsForSize/);
   assert.match(main, /shouldUseHeavyFindHighlights/);
