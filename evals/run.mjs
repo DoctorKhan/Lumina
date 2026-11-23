@@ -12,8 +12,10 @@
 //            <editor_context> note from src-tauri/src/lib.rs, and each message
 //            prefixed by formatEditorContext() from src/llmContext.ts.
 //
-// Usage: just eval [--runs N] [--model sonnet] [--only id,id] [--conditions legacy,context] [--concurrency 3]
-// Costs real API usage: 5 scenarios × 2 conditions × runs.
+// Usage: just eval [--only id,id] [--model haiku] [--runs N] [--baseline] [--concurrency 3]
+// Default: the context condition only, 5 sessions on the CLI's default model.
+// --baseline also reruns the legacy condition (its result never changes; the
+// recorded baseline is in evals/README.md). Never run by `just test`.
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -27,13 +29,14 @@ import { FIXTURE, buildScenarios } from './scenarios.mjs';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
 function parseArgs(argv) {
-    const args = { runs: 1, model: null, only: null, conditions: ['legacy', 'context'], concurrency: 3, timeoutMs: 300_000 };
+    const args = { runs: 1, model: null, only: null, conditions: ['context'], concurrency: 3, timeoutMs: 300_000 };
     for (let i = 0; i < argv.length; i += 1) {
         const [flag, value] = [argv[i], argv[i + 1]];
         if (flag === '--runs') { args.runs = Number(value); i += 1; }
         else if (flag === '--model') { args.model = value; i += 1; }
         else if (flag === '--only') { args.only = value.split(','); i += 1; }
         else if (flag === '--conditions') { args.conditions = value.split(','); i += 1; }
+        else if (flag === '--baseline') { args.conditions = ['legacy', 'context']; }
         else if (flag === '--concurrency') { args.concurrency = Number(value); i += 1; }
         else if (flag === '--timeout') { args.timeoutMs = Number(value) * 1000; i += 1; }
         else throw new Error(`Unknown argument: ${flag}`);

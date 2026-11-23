@@ -17,7 +17,7 @@ Vite + vanilla JS frontend in `src/`, tests in `test/` (`node --test`).
 | `just dev` | Run the app with hot reload |
 | `just test` | JS tests + version-source check (~3s) |
 | `just install` | Rebuild this checkout and install `/Applications/Lumina.app` (~20s incremental) |
-| `just eval [--runs N] [--model M]` | Assistant-context evals against the real Claude CLI (costs API usage; see `evals/README.md`) |
+| `just eval [--only id] [--model haiku]` | Assistant-context evals via the real Claude CLI. Costs usage: run only when changing assistant context/prompts, never routinely (see `evals/README.md`) |
 | `just release [patch\|minor\|major]` | Test, bump versions, commit, tag, push, publish. Requires a clean tree. |
 
 - Use **pnpm**, never npm or npx (`pnpm exec <bin>` instead of `npx`).

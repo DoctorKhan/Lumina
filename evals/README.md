@@ -6,11 +6,22 @@ user means by "this", "here" or "this section". Each scenario sets up the editor
 message through the real Claude CLI in a temporary folder, and grades the result
 by diffing the file. Grading is deterministic: no LLM judge.
 
+Nothing runs these automatically; `just test` covers the context block itself
+for free (`test/llm-context.test.js`). Run the evals when you change the context
+format, the system-prompt note, or the assistant wiring.
+
 ```sh
-just eval                          # 5 scenarios × legacy/context, 1 run each
-just eval --runs 3 --conditions context
-just eval --only duplicate-sentence --model sonnet
+just eval                               # context condition, 5 sessions
+just eval --only duplicate-sentence     # one scenario
+just eval --model haiku                 # several times cheaper; weaker signal
+just eval --baseline                    # also rerun the legacy condition
+just eval --runs 3                      # check flakiness
 ```
+
+Most of the cost per session is Claude Code's own system prompt and tool
+definitions, not the fixture, so cost scales with the number of sessions.
+If the CLI is signed in with a Claude subscription, usage counts against the
+plan; the `total_cost_usd` it reports is then an estimate.
 
 Conditions:
 
