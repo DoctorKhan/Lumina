@@ -309,8 +309,10 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   // transparent for them (it left the editor blank during find).
   assert.match(main, /hasMatches\s*&& shouldUseHeavyFindHighlights\(editor\.value\.length\)/);
   assert.match(css, /find-active:has\(\.editor-highlight-layer:empty\)/);
-  // Large-doc offset estimates account for soft wrap.
-  assert.match(main, /visualRowsBeforeOffset\(/);
+  // Large-doc scroll maps account for soft wrap; explicit jumps measure
+  // exactly and their own scroll event doesn't re-sync the preview.
+  assert.match(main, /hardLineRowStarts\(value, editorWrapColumns\(\)\)/);
+  assert.match(main, /const jumpEcho = editor\.scrollTop === editorScrollTopSyncedByJump/);
   assert.match(css, /preview-find-match/);
   assert.match(main, /function toggleFindOption/);
   assert.match(main, /find-opt-case/);

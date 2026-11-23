@@ -15,7 +15,8 @@
         import { open as openDialog, save as saveDialog, message as messageDialog, ask as askDialog } from '@tauri-apps/plugin-dialog';
         import { updateCheckDialog } from './updateCheckDialog.ts';
         import { createOwnWriteTracker } from './ownWrites.ts';
-        import { visualRowsBeforeOffset } from './editorWrapEstimate.ts';
+        import { hardLineRowStarts } from './editorWrapEstimate.ts';
+        import { closeMenusOnEscape, makeKeyboardSplitter } from './uiAccessibility.ts';
 import { compareVersions, isInstallableFromGitHub, parseVersion, selectLatestUpdateTag } from './update.js';
         import {
             createInstallProgressState,
@@ -618,6 +619,8 @@ const maxRecentFilePaths = 10;
         let previewPipelineBusy = false;
         let previewPipelinePending = false;
         let previewInputDebounceTimer = null;
+        /** Editor scrollTop set by an outline/find jump that already synced the preview. */
+        let editorScrollTopSyncedByJump = null;
         let previewInputIdleHandle = null;
         let lastInputRenderedSource = null;
         const previewInputIdleTimeoutMs = 1000;
@@ -741,7 +744,7 @@ const maxRecentFilePaths = 10;
         function updateEditorMetrics() {
             const rawValue = editor.value;
             const wordCount = countWords(rawValue);
-            charCount.textContent = `${rawValue.length} chars • ${wordCount} words`;
+            charCount.textContent = `${rawValue.length.toLocaleString()} chars · ${wordCount.toLocaleString()} words`;
         }
 
         function scrollEditorToOffset(offset) {
@@ -1163,7 +1166,7 @@ const maxRecentFilePaths = 10;
             editor.setSelectionRange(0, 0);
             editor.scrollTop = 0;
             setFilenameLabel(label, fullPath);
-            charCount.textContent = `${content.length} chars`;
+            charCount.textContent = `${content.length.toLocaleString()} chars`;
             resetEditorHistory();
             syncDocumentDirtyFromContent();
             schedulePreviewUpdate({ preferIdle: true });
@@ -2183,17 +2186,13 @@ async function openRecentFile(recentIndex = null) {
                     ? parsedLineHeight
                     : DEFAULT_LINE_HEIGHT_PX;
 
-            // Large docs: hard-line estimate only. Building a DOM mirror and reading
-            // offsetTop per line freezes the UI on pane toggles / scroll sync.
+            // Large docs: building a DOM mirror and reading offsetTop per line
+            // freezes the UI on pane toggles / scroll sync, so estimate. The
+            // estimate must include soft wrap: prose paragraphs are single long
+            // lines, and counting newlines alone drifts hundreds of rows.
             if (isLargeDocument(value.length)) {
-                const map = [{ line: 0, top: 0 }];
-                let line = 0;
-                for (let index = 0; index < value.length; index += 1) {
-                    if (value[index] !== '\n') continue;
-                    line += 1;
-                    map.push({ line, top: line * lineHeight });
-                }
-                editorVisualLineMap = map;
+                const rowStarts = hardLineRowStarts(value, editorWrapColumns());
+                editorVisualLineMap = rowStarts.map((row, line) => ({ line, top: row * lineHeight }));
                 editorVisualLineMapText = value;
                 editorVisualLineMapWidth = width;
                 editorVisualLineMapDirty = false;
@@ -2268,21 +2267,9 @@ async function openRecentFile(recentIndex = null) {
             const value = editor.value;
             const clamped = Math.max(0, Math.min(offset, value.length));
 
-            // Large docs: avoid cloning the whole document into a measure element.
-            if (isLargeDocument(value.length)) {
-                const style = getComputedStyle(editor);
-                const parsedLineHeight = parseFloat(style.lineHeight);
-                const lineHeight =
-                    Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
-                        ? parsedLineHeight
-                        : DEFAULT_LINE_HEIGHT_PX;
-                // Wrap-aware row estimate: prose paragraphs are single long
-                // lines, so counting newlines alone lands far above the target.
-                const rows = visualRowsBeforeOffset(value, clamped, editorWrapColumns());
-                end({ approximated: true });
-                return rows * lineHeight;
-            }
-
+            // Always measure exactly: this runs only for explicit jumps (outline,
+            // find, links), where one layout of a hidden mirror is cheap, and an
+            // estimate lands visibly off in long wrapped prose.
             const paddingTop = parseFloat(getComputedStyle(editor).paddingTop) || 0;
             const fragment = document.createDocumentFragment();
 
@@ -2918,7 +2905,7 @@ function hideInstallUpdateBadge() {
         function createTerminalXterm(tab) {
             const xterm = new Terminal({
                 cursorBlink: true,
-                fontFamily: '"Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Apple Symbols", "Apple Color Emoji", monospace',
+                fontFamily: '"Fira Code Variable", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Apple Symbols", "Apple Color Emoji", monospace',
                 fontSize: 13,
                 allowProposedApi: true,
                 theme: terminalTheme()
@@ -6032,6 +6019,58 @@ document.addEventListener('click', (event) => {
             resizeTerminalsLive();
         });
 
+        makeKeyboardSplitter(paneResizer, {
+            label: 'Resize editor and preview',
+            min: 20,
+            max: 80,
+            defaultValue: 50,
+            get: () => {
+                const total = (workspacePanes || editorContainer).getBoundingClientRect().width;
+                return total > 0 ? (editorPane.getBoundingClientRect().width / total) * 100 : 50;
+            },
+            set: (editorPercent) => {
+                if (sourceCollapsed) return;
+                editorPane.style.flex = `1 1 ${editorPercent}%`;
+                previewPane.style.flex = `1 1 ${100 - editorPercent}%`;
+            },
+            onChange: resizeTerminals
+        });
+
+        makeKeyboardSplitter(sidePaneResizer, {
+            label: 'Resize side pane',
+            min: 24,
+            max: 65,
+            defaultValue: 34,
+            controlsRightPane: true,
+            get: () => sidePanePercent,
+            set: (percent) => {
+                if (!sidePane || visibleSidePaneCount() === 0) return;
+                sidePanePercent = percent;
+                sidePane.style.flexBasis = `${sidePanePercent}%`;
+            },
+            onChange: resizeTerminals
+        });
+
+        closeMenusOnEscape([
+            { menu: toggleAiMenu, button: toggleAiMenuBtn, close: closeAiPickerMenu },
+            {
+                menu: claudeApplyMenu,
+                button: claudeApplyMenuBtn,
+                close: () => {
+                    claudeApplyMenu.classList.add('hidden');
+                    claudeApplyMenuBtn.setAttribute('aria-expanded', 'false');
+                }
+            },
+            {
+                menu: agentApplyMenu,
+                button: agentApplyMenuBtn,
+                close: () => {
+                    agentApplyMenu?.classList.add('hidden');
+                    agentApplyMenuBtn?.setAttribute('aria-expanded', 'false');
+                }
+            }
+        ]);
+
         // Vertical drag between stacked side panes: shift weight from one neighbor to
         // the other while keeping their combined weight (and the panes below) fixed.
         const sidePaneElements = { terminal: terminalPane, claude: claudePane, agent: agentPane, files: filesPane, git: gitPane };
@@ -6709,7 +6748,12 @@ document.addEventListener('click', (event) => {
             const maxScroll = Math.max(0, editor.scrollHeight - editor.clientHeight);
             editor.scrollTop = Math.min(maxScroll, Math.max(0, targetTop));
             syncHighlightLayerScroll();
-            if (syncPreview) syncPreviewScrollToEditor(start);
+            if (syncPreview) {
+                // Sync the preview to the exact source offset, and don't let this
+                // scroll's own event re-sync it from the coarser line map.
+                syncPreviewScrollToEditor(start);
+                editorScrollTopSyncedByJump = editor.scrollTop;
+            }
         }
 
         function revealMatchAtCursor({ focusEditor } = {}) {
@@ -7239,7 +7283,15 @@ document.addEventListener('click', (event) => {
                     editorScrollSyncFrame = null;
                     // While a render is pending the preview's line map is stale;
                     // executePreviewRender() syncs once it lands.
-                    if (previewInputDebounceTimer == null && previewInputIdleHandle == null) {
+                    // A jump already synced the preview to its exact target; only
+                    // re-sync once the user has scrolled away from it.
+                    const jumpEcho = editor.scrollTop === editorScrollTopSyncedByJump;
+                    if (!jumpEcho) editorScrollTopSyncedByJump = null;
+                    if (
+                        !jumpEcho &&
+                        previewInputDebounceTimer == null &&
+                        previewInputIdleHandle == null
+                    ) {
                         syncPreviewScrollToEditor();
                     }
                     updateOutlineActiveItem();

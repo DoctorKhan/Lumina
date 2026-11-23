@@ -89,15 +89,15 @@
                         <div class="find-input-wrap">
                             <input id="find-input" type="search" class="find-replace-input" placeholder="Find…" autocomplete="off" spellcheck="false" />
                             <div class="find-options" role="group" aria-label="Search options">
-                                <button id="find-opt-case" type="button" class="find-option-btn" aria-pressed="false" title="Match case (⌥⌘C)">Aa</button>
-                                <button id="find-opt-word" type="button" class="find-option-btn" aria-pressed="false" title="Match whole word (⌥⌘W)"><span class="find-option-word">ab</span></button>
-                                <button id="find-opt-regex" type="button" class="find-option-btn" aria-pressed="false" title="Use regular expression (⌥⌘R)">.*</button>
+                                <button id="find-opt-case" type="button" class="find-option-btn" aria-pressed="false" title="Match case (⌥⌘C)" aria-label="Match case">Aa</button>
+                                <button id="find-opt-word" type="button" class="find-option-btn" aria-pressed="false" title="Match whole word (⌥⌘W)" aria-label="Match whole word"><span class="find-option-word">ab</span></button>
+                                <button id="find-opt-regex" type="button" class="find-option-btn" aria-pressed="false" title="Use regular expression (⌥⌘R)" aria-label="Use regular expression">.*</button>
                             </div>
                         </div>
                         <span id="find-match-status" class="find-match-status" aria-live="polite"></span>
                         <div class="find-replace-actions">
-                            <button id="find-prev-btn" type="button" class="find-replace-btn" title="Previous match (⌘⇧G)">↑</button>
-                            <button id="find-next-btn" type="button" class="find-replace-btn" title="Next match (⌘G)">↓</button>
+                            <button id="find-prev-btn" type="button" class="find-replace-btn" title="Previous match (⌘⇧G)" aria-label="Previous match">↑</button>
+                            <button id="find-next-btn" type="button" class="find-replace-btn" title="Next match (⌘G)" aria-label="Next match">↓</button>
                         </div>
                     </div>
                     <div id="find-replace-replace-row" class="find-replace-row hidden">
@@ -105,7 +105,7 @@
                         <input id="replace-input" type="text" class="find-replace-input" placeholder="Replace…" autocomplete="off" spellcheck="false" />
                         <div class="find-replace-actions">
                             <button id="replace-btn" type="button" class="find-replace-btn find-replace-btn-primary" title="Replace (Enter)">Replace</button>
-                            <button id="replace-all-btn" type="button" class="find-replace-btn" title="Replace all">All</button>
+                            <button id="replace-all-btn" type="button" class="find-replace-btn" title="Replace all" aria-label="Replace all">All</button>
                         </div>
                     </div>
                     <button id="find-replace-close-btn" type="button" class="find-replace-close-btn" title="Close (Esc)" aria-label="Close find and replace">×</button>
@@ -311,7 +311,7 @@
                 <div class="git-commit-bar shrink-0">
                     <textarea id="git-commit-message" class="git-commit-input" rows="2" placeholder="Commit message… (⌘↵ to commit)" spellcheck="false"></textarea>
                     <div class="git-commit-actions">
-                        <button id="git-generate-btn" class="git-action-button" title="Draft a commit message from staged changes with Claude">✨ Generate</button>
+                        <button id="git-generate-btn" class="git-action-button" title="Draft a commit message from staged changes with Claude"><span aria-hidden="true">✨ </span>Generate</button>
                         <button id="git-commit-btn" class="git-action-button git-action-primary" title="Commit staged changes">Commit</button>
                     </div>
                 </div>

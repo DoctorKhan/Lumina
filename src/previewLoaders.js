@@ -102,7 +102,7 @@ const MERMAID_INIT = {
         rankSpacing: 64
     },
     themeVariables: {
-        fontFamily: 'Inter, ui-sans-serif, system-ui, sans-serif',
+        fontFamily: '"Inter Variable", Inter, ui-sans-serif, system-ui, sans-serif',
         primaryColor: '#eef2ff',
         primaryTextColor: '#1e293b',
         primaryBorderColor: '#6366f1',
@@ -127,9 +127,9 @@ async function ensureMermaid() {
     // requested. Explicitly request the weights Mermaid uses, then wait.
     if (document.fonts?.load) {
         await Promise.all([
-            document.fonts.load('400 16px Inter'),
-            document.fonts.load('600 16px Inter'),
-            document.fonts.load('700 16px Inter')
+            document.fonts.load('400 16px "Inter Variable"'),
+            document.fonts.load('600 16px "Inter Variable"'),
+            document.fonts.load('700 16px "Inter Variable"')
         ]).catch(() => {});
     }
     if (document.fonts?.ready) {
