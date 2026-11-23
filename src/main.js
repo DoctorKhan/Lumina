@@ -19,6 +19,7 @@
         import { closeMenusOnEscape, makeKeyboardSplitter } from './uiAccessibility.ts';
         import { buildEditorContext, contextChipLabel, withEditorContext } from './llmContext.ts';
         import { ASSISTANT_PRESETS } from './assistantPresets.ts';
+        import { baselineForTurn, isAssistantEdit } from './assistantEdits.ts';
 import { compareVersions, isInstallableFromGitHub, parseVersion, selectLatestUpdateTag } from './update.js';
         import {
             createInstallProgressState,
@@ -1361,6 +1362,32 @@ const assistantContextEnabled = {
     agent: localStorage.getItem(assistantContextStorageKey('agent')) !== 'off'
 };
 
+// Assistant edits: the editor content before the first unreviewed turn, so
+// changes the assistant writes to disk can be shown as a diff and reverted.
+let assistantBaseline = null;
+let lastAssistantTurnEndedAt = null;
+let assistantWasBusy = false;
+
+function assistantBusyNow() {
+    return Boolean(claudeChatState?.busy || agentChatState?.busy);
+}
+
+/** Called from the busy-UI updaters; records when the last turn finished. */
+function noteAssistantBusyChange() {
+    const busy = assistantBusyNow();
+    if (assistantWasBusy && !busy) lastAssistantTurnEndedAt = performance.now();
+    assistantWasBusy = busy;
+}
+
+function beginAssistantTurn(provider) {
+    if (!currentFilePath) return;
+    assistantBaseline = baselineForTurn(
+        assistantBaseline,
+        { path: currentFilePath, content: editor.value, provider },
+        documentAlertMode === 'ai-edit'
+    );
+}
+
 function currentEditorContext() {
     return buildEditorContext({
         filePath: currentFilePath,
@@ -1476,6 +1503,17 @@ function applyExternalFileUpdate(file) {
     // Also skip reports of what we wrote or loaded ourselves, even if the user
     // has typed more since: that's not an external change.
     if (ownWrites.isOwnWrite(file, currentFileMtime, lastPersistedContent)) return;
+    if (isAssistantEdit({
+        baseline: assistantBaseline,
+        changedPath: file.path,
+        assistantBusy: assistantBusyNow(),
+        lastTurnEndedAt: lastAssistantTurnEndedAt,
+        now: performance.now(),
+        reviewOpen: documentAlertMode === 'ai-edit'
+    })) {
+        applyAssistantEdit(file);
+        return;
+    }
     if (shouldBlockExternalReload(isDocumentDirty(), file.content, editor.value)) {
         pendingExternalFile = file;
         showDocumentAlertBanner('disk-changed', file);
@@ -1486,6 +1524,68 @@ function applyExternalFileUpdate(file) {
     markDocumentPersisted(file.content);
     updateEditorMetrics();
     void updatePreview();
+}
+
+// Apply an assistant's on-disk edit as one undoable step and open the review
+// banner (diff against the pre-turn baseline, Keep / Revert). If the user typed
+// during the turn, don't overwrite their text: fall back to the conflict banner.
+function applyAssistantEdit(file) {
+    if (isDocumentDirty()) {
+        pendingExternalFile = file;
+        showDocumentAlertBanner('disk-changed', file);
+        return;
+    }
+    pushEditorHistory();
+    const { selectionStart, selectionEnd, scrollTop } = editor;
+    currentFileMtime = file.modifiedMs ?? currentFileMtime;
+    editor.value = file.content;
+    const length = file.content.length;
+    editor.setSelectionRange(Math.min(selectionStart, length), Math.min(selectionEnd, length));
+    editor.scrollTop = scrollTop;
+    markDocumentPersisted(file.content);
+    markEditorVisualLineMapDirty();
+    updateEditorMetrics();
+    scheduleDocumentOutlineRefresh();
+    void updatePreview();
+    const baseline = assistantBaseline;
+    showDocumentConflictBanner({
+        mode: 'ai-edit',
+        message: `${baseline.provider} edited "${basename(file.path)}". The changes are in the editor; keep them or revert to the version before.`,
+        leftContent: baseline.content,
+        rightContent: file.content
+    });
+}
+
+function keepAssistantEdit() {
+    const provider = assistantBaseline?.provider || 'the assistant';
+    assistantBaseline = null;
+    hideDocumentAlertBanner();
+    setUpdateStatus(`Kept ${provider}'s edits.`);
+}
+
+async function revertAssistantEdit() {
+    const baseline = assistantBaseline;
+    if (!baseline || baseline.path !== currentFilePath) {
+        hideDocumentAlertBanner();
+        return;
+    }
+    pushEditorHistory();
+    editor.value = baseline.content;
+    markEditorVisualLineMapDirty();
+    try {
+        const file = await writeOpenDocument(currentFilePath, baseline.content);
+        currentFileMtime = file.modifiedMs ?? currentFileMtime;
+        markDocumentPersisted(baseline.content);
+    } catch (error) {
+        syncDocumentDirtyFromContent();
+        setUpdateStatus(`Revert saved to the editor but not to disk: ${error?.message || error}`);
+    }
+    assistantBaseline = null;
+    hideDocumentAlertBanner();
+    updateEditorMetrics();
+    scheduleDocumentOutlineRefresh();
+    void updatePreview();
+    setUpdateStatus(`Reverted ${baseline.provider}'s edits.`);
 }
 
 function isDocumentDirty() {
@@ -1542,7 +1642,7 @@ function markDocumentPersisted(content = editor.value) {
     lastPersistedContent = content;
     documentDirtyFlag = false;
     refreshDirtyIndicator();
-    if (!isDocumentDirty()) {
+    if (!isDocumentDirty() && documentAlertMode !== 'ai-edit') {
         hideDocumentAlertBanner();
         void deleteRecoveryForCurrentFile();
     }
@@ -3652,6 +3752,7 @@ async function submitClaudeMessage(text, { display = null, contextLabel = null }
     try {
         await toggleClaude(true);
         if (!claudeStarted || !claudeChatState) return;
+        beginAssistantTurn('Claude');
         appendUserTurn(claudeChatState, display ?? message);
         if (contextLabel) claudeChatState.turns[claudeChatState.turns.length - 1].contextLabel = contextLabel;
         renderClaudeChat();
@@ -3940,6 +4041,7 @@ let claudeFooterEl = null;
 
 // Reflect run state in the header: status text, Stop button, composer hint.
 function updateClaudeBusyUI() {
+    noteAssistantBusyChange();
     const busy = Boolean(claudeChatState && claudeChatState.busy);
     const stalled = Boolean(claudeChatState && claudeChatState.stalled);
     if (claudeStatus) {
@@ -4098,6 +4200,7 @@ function formatAgentStatus(state, queueLen) {
 }
 
 function updateAgentBusyUI() {
+    noteAssistantBusyChange();
     const busy = Boolean(agentChatState && agentChatState.busy);
     const stalled = Boolean(agentChatState && agentChatState.stalled);
     if (agentStatus) {
@@ -4171,6 +4274,7 @@ async function dispatchAgentMessage(item, { fromQueue = false } = {}) {
     updateAgentBusyUI();
     // Queued messages were saved when sent; save again in case of edits since.
     await persistBufferForAssistant();
+    beginAssistantTurn(agentProviderName());
     if (currentFilePath) startFileWatcher(currentFilePath, currentFileMtime);
     const isHermes = activeAiProvider === 'hermes';
     try {
@@ -5924,6 +6028,10 @@ function keepEditsOverDiskChange() {
 }
 
 documentAlertPrimaryBtn?.addEventListener('click', () => {
+    if (documentAlertMode === 'ai-edit') {
+        keepAssistantEdit();
+        return;
+    }
     if (documentAlertMode === 'disk-changed') {
         keepEditsOverDiskChange();
         return;
@@ -5938,6 +6046,10 @@ documentAlertPrimaryBtn?.addEventListener('click', () => {
 });
 
 documentAlertSecondaryBtn?.addEventListener('click', () => {
+    if (documentAlertMode === 'ai-edit') {
+        void revertAssistantEdit();
+        return;
+    }
     if (documentAlertMode === 'disk-changed') {
         void applyPendingExternalFile();
         return;
@@ -5953,6 +6065,10 @@ documentAlertSecondaryBtn?.addEventListener('click', () => {
 });
 
 documentAlertDismissBtn?.addEventListener('click', () => {
+    if (documentAlertMode === 'ai-edit') {
+        keepAssistantEdit();
+        return;
+    }
     if (documentAlertMode === 'disk-changed') {
         keepEditsOverDiskChange();
         return;

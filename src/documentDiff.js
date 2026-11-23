@@ -190,6 +190,14 @@ export function describeConflictAction(mode) {
                 leftLabel: 'Your edits',
                 rightLabel: 'On disk'
             };
+        case 'ai-edit':
+            return {
+                title: 'Review assistant edits',
+                primaryLabel: 'Keep',
+                secondaryLabel: 'Revert',
+                leftLabel: 'Before',
+                rightLabel: 'After'
+            };
         case 'recovery':
             return {
                 title: 'Recovered draft available',
