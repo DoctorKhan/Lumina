@@ -17,6 +17,8 @@
         import { createOwnWriteTracker } from './ownWrites.ts';
         import { hardLineRowStarts } from './editorWrapEstimate.ts';
         import { closeMenusOnEscape, makeKeyboardSplitter } from './uiAccessibility.ts';
+        import { buildEditorContext, contextChipLabel, withEditorContext } from './llmContext.ts';
+        import { ASSISTANT_PRESETS } from './assistantPresets.ts';
 import { compareVersions, isInstallableFromGitHub, parseVersion, selectLatestUpdateTag } from './update.js';
         import {
             createInstallProgressState,
@@ -223,8 +225,9 @@ const shareRepoLink = document.getElementById('share-repo-link');
         const toggleAiBtn = document.getElementById('toggle-ai-btn');
         const toggleAiMenuBtn = document.getElementById('toggle-ai-menu-btn');
         const toggleAiMenu = document.getElementById('toggle-ai-menu');
-const claudeSendContextBtn = document.getElementById('claude-send-context-btn');
 const claudePresetsBtn = document.getElementById('claude-presets-btn');
+const claudePresetsMenu = document.getElementById('claude-presets-menu');
+const claudeContextChip = document.getElementById('claude-context-chip');
 const claudeApplyMenuBtn = document.getElementById('claude-apply-menu-btn');
 const claudeApplyMenu = document.getElementById('claude-apply-menu');
 const claudePullFileBtn = document.getElementById('claude-pull-file-btn');
@@ -267,8 +270,9 @@ const claudeWorkspaceStatus = document.getElementById('claude-workspace-status')
         const agentForceCheckbox = document.getElementById('agent-force');
         const agentForceLabel = document.getElementById('agent-force-label');
         const agentProviderNameEl = document.getElementById('agent-provider-name');
-        const agentSendContextBtn = document.getElementById('agent-send-context-btn');
         const agentPresetsBtn = document.getElementById('agent-presets-btn');
+        const agentPresetsMenu = document.getElementById('agent-presets-menu');
+        const agentContextChip = document.getElementById('agent-context-chip');
         const agentApplyMenuBtn = document.getElementById('agent-apply-menu-btn');
         const agentApplyMenu = document.getElementById('agent-apply-menu');
         const agentPullFileBtn = document.getElementById('agent-pull-file-btn');
@@ -345,8 +349,6 @@ const claudeWorkspaceStatus = document.getElementById('claude-workspace-status')
         // longer re-pastes the block. `undefined` so the first send always fires,
         // even for an unsaved doc (whose path is null). We also suppress the focus
         // our own programmatic sends trigger.
-        let lastClaudeContextPath;
-        let suppressClaudeFocusContext = false;
         let gitVisible = false;
         let filesVisible = false;
         let filesRootPath = null;
@@ -1300,7 +1302,7 @@ function writeRecentFilePaths(paths) {
             if (typeof highlightCurrentFileRow === 'function') highlightCurrentFileRow();
             updateClaudeWorkspaceLabel();
             updateAgentWorkspaceLabel();
-            void maybeAutoSendClaudeFileSwitch();
+            scheduleAssistantContextChips();
         }
 
         function updateClaudeWorkspaceLabel() {
@@ -1330,25 +1332,6 @@ function writeRecentFilePaths(paths) {
             agentWorkspaceStatus.title = currentFileDirectory() || currentFilePath || '';
         }
 
-        async function maybeAutoSendClaudeFileSwitch() {
-            if (!claudeStarted) return;
-            if (currentFilePath === lastClaudeContextPath) return;
-            if (!currentFilePath) {
-                lastClaudeContextPath = currentFilePath;
-                return;
-            }
-            const message = `Now editing: ${currentFilePath}\n(Replaces any previous file context.)`;
-            suppressClaudeFocusContext = true;
-            try {
-                await submitClaudeMessage(message);
-                lastClaudeContextPath = currentFilePath;
-            } catch (_) {
-                // Best-effort — Claude may not be ready to accept input yet.
-            } finally {
-                setTimeout(() => { suppressClaudeFocusContext = false; }, 0);
-            }
-        }
-
         function forgetOpenedPath(path) {
             if (localStorage.getItem(lastOpenedFilePathKey) === path) {
                 localStorage.removeItem(lastOpenedFilePathKey);
@@ -1368,49 +1351,105 @@ function currentSelectionText() {
     return editor.value.slice(editor.selectionStart, editor.selectionEnd);
 }
 
-function currentCursorContext() {
-    const value = editor.value;
-    const beforeCursor = value.slice(0, editor.selectionStart);
-    const lineNumber = beforeCursor.split('\n').length;
-    const headingMatch = [...beforeCursor.matchAll(/^#{1,6}\s+(.+)$/gm)].pop();
+// ----- Assistant context ---------------------------------------------------
+// Every message to Claude / Cursor Agent / Hermes carries a snapshot of the
+// editor (file, section, cursor, selection) taken when it is sent, shown as a
+// chip above the composer that the user can switch off.
+const assistantContextStorageKey = (key) => `lumina-${key}-editor-context`;
+const assistantContextEnabled = {
+    claude: localStorage.getItem(assistantContextStorageKey('claude')) !== 'off',
+    agent: localStorage.getItem(assistantContextStorageKey('agent')) !== 'off'
+};
+
+function currentEditorContext() {
+    return buildEditorContext({
+        filePath: currentFilePath,
+        text: editor.value,
+        selectionStart: editor.selectionStart,
+        selectionEnd: editor.selectionEnd,
+        dirty: isDocumentDirty()
+    });
+}
+
+let assistantContextChipFrame = null;
+function scheduleAssistantContextChips() {
+    if (assistantContextChipFrame != null) return;
+    assistantContextChipFrame = requestAnimationFrame(() => {
+        assistantContextChipFrame = null;
+        refreshAssistantContextChips();
+    });
+}
+
+function refreshAssistantContextChips() {
+    const chips = [[claudeContextChip, 'claude'], [agentContextChip, 'agent']]
+        .filter(([chip]) => chip && chip.offsetParent !== null);
+    if (!chips.length) return;
+    const label = contextChipLabel(currentEditorContext());
+    for (const [chip, key] of chips) {
+        const enabled = assistantContextEnabled[key];
+        const labelEl = chip.querySelector('.composer-context-label');
+        if (labelEl) labelEl.textContent = label;
+        chip.setAttribute('aria-pressed', String(enabled));
+        chip.title = enabled
+            ? 'Sent with your message: file, section, cursor and selection. Click to leave it out.'
+            : 'Editor context is off. Click to send it with your messages.';
+    }
+}
+
+function toggleAssistantContext(key) {
+    assistantContextEnabled[key] = !assistantContextEnabled[key];
+    try {
+        localStorage.setItem(assistantContextStorageKey(key), assistantContextEnabled[key] ? 'on' : 'off');
+    } catch (_) { /* per-viewer convenience only */ }
+    refreshAssistantContextChips();
+}
+
+// The assistants read and edit the file on disk, so make the disk match the
+// editor before every turn. Skipped while an outside change is unresolved, so
+// it isn't silently overwritten (the context block then says "unsaved").
+async function persistBufferForAssistant() {
+    if (!currentFilePath || !isDocumentDirty()) return;
+    if (documentAlertMode === 'disk-changed') return;
+    const content = editor.value;
+    try {
+        const file = await writeOpenDocument(currentFilePath, content);
+        currentFileMtime = file.modifiedMs ?? currentFileMtime;
+        markDocumentPersisted(content);
+        syncDocumentDirtyFromContent();
+    } catch (error) {
+        setUpdateStatus(`Couldn't save before sending: ${error?.message || error}`);
+    }
+}
+
+/** Saves the buffer, then returns what to send and what to show in the transcript. */
+async function prepareAssistantMessage(key, text) {
+    await persistBufferForAssistant();
+    const context = assistantContextEnabled[key] ? currentEditorContext() : null;
     return {
-        lineNumber,
-        heading: headingMatch?.[1] || 'Document start',
-        hasSelection: editor.selectionStart !== editor.selectionEnd,
-        selection: currentSelectionText()
+        send: withEditorContext(text, context),
+        display: text,
+        contextLabel: context ? contextChipLabel(context) : null
     };
 }
 
-function agentBaseContext() {
-    const context = currentCursorContext();
-    const sourceLabel = currentFilePath || 'Unsaved Lumina document';
-    const selectionBlock = context.hasSelection
-        ? `\n\nCurrent selection:\n\`\`\`markdown\n${context.selection}\n\`\`\``
-        : '';
-
-    return `You are helping edit a Markdown document in Lumina.
-
-File: ${agentWorkspaceFilePath || sourceLabel}
-Cursor line: ${context.lineNumber}
-Nearest heading: ${context.heading}
-
-This file is in your workspace — read and edit it directly on disk. Keep edits valid Markdown.${selectionBlock}`;
+function renderAssistantPresetsMenu(menu, onPick) {
+    if (!menu) return;
+    menu.replaceChildren(...ASSISTANT_PRESETS.map((preset) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.setAttribute('role', 'menuitem');
+        item.textContent = preset.label;
+        item.title = preset.prompt;
+        item.addEventListener('click', () => onPick(preset));
+        return item;
+    }));
 }
 
-function claudeBaseContext() {
-    const context = currentCursorContext();
-    const sourceLabel = currentFilePath || 'Unsaved Lumina document';
-    const selectionBlock = context.hasSelection
-        ? `\n\nCurrent selection:\n\`\`\`markdown\n${context.selection}\n\`\`\``
-        : '';
-
-    return `You are helping edit a Markdown document in Lumina.
-
-File: ${claudeWorkspaceFilePath || sourceLabel}
-Cursor line: ${context.lineNumber}
-Nearest heading: ${context.heading}
-
-This file is in your working folder — read and edit it directly on disk. Keep edits valid Markdown.${selectionBlock}`;
+function setPresetsMenuOpen(menu, button, open) {
+    if (!menu) return;
+    menu.classList.toggle('hidden', !open);
+    button?.setAttribute('aria-expanded', String(open));
+    if (open) menu.querySelector('button')?.focus();
 }
 
 // The backend pushes `lumina-file-changed` whenever the open file is modified on
@@ -3606,30 +3645,22 @@ async function checkForUpdate({ background = false, force = false } = {}) {
 // Core send: make sure the chat session is live, append the user turn to the
 // transcript, and hand it to the CLI over stream-json. A no-op for blank text or
 // while a reply is still streaming (use Stop to interrupt first).
-async function submitClaudeMessage(text) {
+async function submitClaudeMessage(text, { display = null, contextLabel = null } = {}) {
     const message = String(text ?? '').replace(/\s+$/, '');
     if (!message.trim()) return;
     if (claudeChatState && claudeChatState.busy) return;
-    suppressClaudeFocusContext = true;
     try {
         await toggleClaude(true);
         if (!claudeStarted || !claudeChatState) return;
-        appendUserTurn(claudeChatState, message);
+        appendUserTurn(claudeChatState, display ?? message);
+        if (contextLabel) claudeChatState.turns[claudeChatState.turns.length - 1].contextLabel = contextLabel;
         renderClaudeChat();
         updateClaudeBusyUI();
         await invoke('claude_chat_send', { text: message });
     } catch (error) {
         if (claudeChatState) claudeChatState.error = `Send failed: ${error?.message || error}`;
         renderClaudeChat();
-    } finally {
-        lastClaudeContextPath = currentFilePath;
-        setTimeout(() => { suppressClaudeFocusContext = false; }, 0);
     }
-}
-
-// sendClaudeContext / presets funnel through here so a "prompt" is just a message.
-async function writeClaudePrompt(prompt) {
-    await submitClaudeMessage(prompt);
 }
 
 // Pasted-image tracking: the textarea shows `[Image #N]` placeholders while the
@@ -3657,10 +3688,13 @@ function resolveAgentPastedImages(text) {
 
 // Composer send: resolve any pasted-image placeholders, then submit.
 async function sendClaudeMessage(text) {
+    if (!String(text ?? '').trim()) return;
+    if (claudeChatState && claudeChatState.busy) return;
     const resolved = resolveClaudePastedImages(text);
     claudePastedImagePaths.clear();
     claudePastedImageCounter.value = 0;
-    await submitClaudeMessage(resolved);
+    const prepared = await prepareAssistantMessage('claude', resolved);
+    await submitClaudeMessage(prepared.send, prepared);
 }
 
 // ----- Chat transcript rendering --------------------------------------------
@@ -3732,6 +3766,13 @@ function createTurnEl(turn) {
 function updateTurnEl(entry, turn, final, describeToolFn = describeTool) {
     if (turn.role === 'user') {
         entry.bubble.textContent = turn.text || '';
+        if (turn.contextLabel) {
+            const tag = document.createElement('div');
+            tag.className = 'claude-bubble-context';
+            tag.textContent = turn.contextLabel;
+            tag.title = 'Editor context sent with this message';
+            entry.bubble.appendChild(tag);
+        }
         entry.bubble.classList.toggle('claude-bubble-queued', Boolean(turn.queued));
         return;
     }
@@ -4111,33 +4152,26 @@ async function ensureAgentChatListener() {
 
 async function drainAgentMessageQueue() {
     if (!agentMessageQueue.length || (agentChatState && agentChatState.busy)) return;
-    const message = agentMessageQueue.shift();
-    if (!message) return;
-    await dispatchAgentMessage(message, { fromQueue: true });
+    const item = agentMessageQueue.shift();
+    if (!item) return;
+    await dispatchAgentMessage(item, { fromQueue: true });
 }
 
-async function dispatchAgentMessage(message, { fromQueue = false } = {}) {
+/** @param {{ send: string, display?: string | null, contextLabel?: string | null }} item */
+async function dispatchAgentMessage(item, { fromQueue = false } = {}) {
+    const message = item.send;
     await toggleAgent(true);
     await ensureAgentChatListener();
     if (!agentChatState) agentChatState = createAgentChatState();
-    if (fromQueue) {
-        if (!activateQueuedUserTurn(agentChatState)) {
-            appendAgentUserTurn(agentChatState, message);
-        }
-    } else {
-        appendAgentUserTurn(agentChatState, message);
+    if (!fromQueue || !activateQueuedUserTurn(agentChatState)) {
+        appendAgentUserTurn(agentChatState, item.display ?? message);
+        if (item.contextLabel) agentChatState.turns[agentChatState.turns.length - 1].contextLabel = item.contextLabel;
     }
     renderAgentChat();
     updateAgentBusyUI();
-    if (currentFilePath) {
-        try {
-            const savedFile = await writeOpenDocument(currentFilePath, editor.value);
-            currentFileMtime = savedFile.modifiedMs ?? currentFileMtime;
-            startFileWatcher(currentFilePath, currentFileMtime);
-        } catch (_) {
-            /* best effort */
-        }
-    }
+    // Queued messages were saved when sent; save again in case of edits since.
+    await persistBufferForAssistant();
+    if (currentFilePath) startFileWatcher(currentFilePath, currentFileMtime);
     const isHermes = activeAiProvider === 'hermes';
     try {
         if (isHermes) {
@@ -4202,24 +4236,28 @@ async function invokeHermesAgentTurn(prompt, cwd) {
     }
 }
 
-async function submitAgentMessage(text) {
+async function submitAgentMessage(text, { display = null, contextLabel = null } = {}) {
     const message = String(text ?? '').replace(/\s+$/, '');
     if (!message.trim()) return;
+    const item = { send: message, display, contextLabel };
     if (agentChatState && agentChatState.busy) {
-        agentMessageQueue.push(message);
-        appendAgentQueuedUserTurn(agentChatState, message);
+        agentMessageQueue.push(item);
+        appendAgentQueuedUserTurn(agentChatState, display ?? message);
+        if (contextLabel) agentChatState.turns[agentChatState.turns.length - 1].contextLabel = contextLabel;
         renderAgentChat();
         updateAgentBusyUI();
         return;
     }
-    await dispatchAgentMessage(message);
+    await dispatchAgentMessage(item);
 }
 
 async function sendAgentMessage(text) {
+    if (!String(text ?? '').trim()) return;
     const resolved = resolveAgentPastedImages(text);
     agentPastedImagePaths.clear();
     agentPastedImageCounter.value = 0;
-    await submitAgentMessage(resolved);
+    const prepared = await prepareAssistantMessage('agent', resolved);
+    await submitAgentMessage(prepared.send, prepared);
 }
 
 async function stopAgentChat() {
@@ -4246,33 +4284,6 @@ async function newAgentChat() {
     resetAgentTranscript();
     updateAgentBusyUI();
     agentInput?.focus();
-}
-
-async function sendAgentContext(extraInstruction = '') {
-    const prompt = `${agentBaseContext()}${extraInstruction ? `\n\nTask: ${extraInstruction}` : ''}`;
-    await submitAgentMessage(prompt);
-}
-
-async function sendAgentPreset() {
-    const presets = [
-        ['Improve writing', 'Improve the clarity, flow, and tone of this Markdown. Preserve meaning and structure.'],
-        ['Summarize', 'Summarize this document into concise bullet points.'],
-        ['Fix Markdown', 'Fix Markdown formatting, list hierarchy, task lists, tables, Mermaid, and LaTeX issues.'],
-        ['Explain math', 'Explain any LaTeX/math content in plain language and flag notation problems.'],
-        ['Create outline', 'Create a clean hierarchical outline for this document.']
-    ];
-    const choice = window.prompt(
-        `Send ${agentProviderName()} prompt:\n\n${presets.map(([label], index) => `${index + 1}. ${label}`).join('\n')}\n\nEnter a number:`
-    );
-    if (!choice) return;
-
-    const preset = presets[Number(choice.trim()) - 1];
-    if (!preset) {
-        setUpdateStatus('Agent prompt selection was not recognized.');
-        return;
-    }
-
-    await sendAgentContext(preset[1]);
 }
 
 async function pullAgentWorkspaceFile() {
@@ -4383,6 +4394,7 @@ function wireComposerImagePaste(input, pastedImagePaths, counterRef, autoSizeFn)
 function wireAgentInputBar() {
     if (!agentInputBar || !agentInput) return;
     agentInput.addEventListener('input', autoSizeAgentInput);
+    agentInput.addEventListener('focus', scheduleAssistantContextChips);
     wireComposerImagePaste(agentInput, agentPastedImagePaths, agentPastedImageCounter, autoSizeAgentInput);
     agentInput.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
@@ -4455,9 +4467,7 @@ function wireClaudeInputBar() {
 
     claudeInput.addEventListener('input', autoSizeClaudeInput);
 
-    claudeInput.addEventListener('focus', () => {
-        void maybeAutoSendClaudeContext();
-    });
+    claudeInput.addEventListener('focus', scheduleAssistantContextChips);
 
     wireComposerImagePaste(claudeInput, claudePastedImagePaths, claudePastedImageCounter, autoSizeClaudeInput);
 
@@ -4483,43 +4493,6 @@ function wireClaudeInputBar() {
         claudeAutoSizeFrame = null;
         void sendClaudeMessage(text);
     });
-}
-
-// Send fresh context when the user focuses into the Claude pane — but only once
-// per document, when you switch files. Refocusing to read/scroll/continue a
-// conversation, or moving the cursor and selecting within the same file, no
-// longer re-pastes the block.
-async function maybeAutoSendClaudeContext() {
-    if (!claudeStarted || suppressClaudeFocusContext) return;
-    if (currentFilePath === lastClaudeContextPath) return;
-    await sendClaudeContext();
-}
-
-async function sendClaudeContext(extraInstruction = '') {
-    const prompt = `${claudeBaseContext()}${extraInstruction ? `\n\nTask: ${extraInstruction}` : ''}`;
-    await writeClaudePrompt(prompt);
-}
-
-async function sendClaudePreset() {
-    const presets = [
-        ['Improve writing', 'Improve the clarity, flow, and tone of this Markdown. Preserve meaning and structure.'],
-        ['Summarize', 'Summarize this document into concise bullet points.'],
-        ['Fix Markdown', 'Fix Markdown formatting, list hierarchy, task lists, tables, Mermaid, and LaTeX issues.'],
-        ['Explain math', 'Explain any LaTeX/math content in plain language and flag notation problems.'],
-        ['Create outline', 'Create a clean hierarchical outline for this document.']
-    ];
-    const choice = window.prompt(
-        `Send Claude prompt:\n\n${presets.map(([label], index) => `${index + 1}. ${label}`).join('\n')}\n\nEnter a number:`
-    );
-    if (!choice) return;
-
-    const preset = presets[Number(choice.trim()) - 1];
-    if (!preset) {
-        setUpdateStatus('Claude prompt selection was not recognized.');
-        return;
-    }
-
-    await sendClaudeContext(preset[1]);
 }
 
 async function pullClaudeWorkspaceFile() {
@@ -4671,8 +4644,6 @@ async function replaceSelectionFromClipboard() {
                 claudeWorkspaceStatus.title = claudeWorkspaceFilePath || 'Claude is using the current terminal directory';
             }
             claudeStarted = true;
-            // Suppress the focus auto-context for the file we just opened with.
-            lastClaudeContextPath = currentFilePath;
             updateClaudeBusyUI();
         }
 
@@ -4961,6 +4932,7 @@ async function replaceSelectionFromClipboard() {
         }
 
         function syncPaneToggleButtons() {
+            scheduleAssistantContextChips();
             setPaneToggleState(toggleSourceBtn, !sourceCollapsed, ['ring-1', 'ring-sky-500/40']);
             setPaneToggleState(toggleTerminalBtn, terminalVisible, ['ring-1', 'ring-sky-500/40']);
             syncAiToggleButton();
@@ -5754,12 +5726,10 @@ async function replaceSelectionFromClipboard() {
             // The single Assistant menu routes to whichever provider is active
             // (Claude gets its own pane; Cursor Agent and Hermes share the Agent pane).
             case 'lumina_ai_context':
-                if (activeAiProvider === 'claude') sendClaudeContext();
-                else sendAgentContext();
+                void focusAssistantComposer();
                 break;
             case 'lumina_ai_prompts':
-                if (activeAiProvider === 'claude') sendClaudePreset();
-                else sendAgentPreset();
+                void focusAssistantComposer({ openPresets: true });
                 break;
             case 'lumina_ai_pull_file':
                 if (activeAiProvider === 'claude') pullClaudeWorkspaceFile();
@@ -5841,8 +5811,14 @@ wireClaudeInputBar();
 wireAgentInputBar();
 agentStopBtn?.addEventListener('click', () => { void stopAgentChat(); });
 agentNewBtn?.addEventListener('click', () => { void newAgentChat(); });
-agentSendContextBtn?.addEventListener('click', () => { void sendAgentContext(); });
-agentPresetsBtn?.addEventListener('click', () => { void sendAgentPreset(); });
+agentPresetsBtn?.addEventListener('click', () => {
+    setPresetsMenuOpen(agentPresetsMenu, agentPresetsBtn, agentPresetsMenu?.classList.contains('hidden'));
+});
+renderAssistantPresetsMenu(agentPresetsMenu, (preset) => {
+    setPresetsMenuOpen(agentPresetsMenu, agentPresetsBtn, false);
+    void sendAgentMessage(preset.prompt);
+});
+agentContextChip?.addEventListener('click', () => toggleAssistantContext('agent'));
 agentApplyMenuBtn?.addEventListener('click', (event) => {
     event.stopPropagation();
     const isHidden = agentApplyMenu.classList.toggle('hidden');
@@ -5851,8 +5827,37 @@ agentApplyMenuBtn?.addEventListener('click', (event) => {
 agentPullFileBtn?.addEventListener('click', () => { void pullAgentWorkspaceFile(); });
 agentReplaceSelectionBtn?.addEventListener('click', () => { void replaceAgentSelectionFromClipboard(); });
 closeAgentBtn?.addEventListener('click', () => toggleAgent(false));
-claudeSendContextBtn.addEventListener('click', () => sendClaudeContext());
-claudePresetsBtn.addEventListener('click', sendClaudePreset);
+claudePresetsBtn.addEventListener('click', () => {
+    setPresetsMenuOpen(claudePresetsMenu, claudePresetsBtn, claudePresetsMenu?.classList.contains('hidden'));
+});
+renderAssistantPresetsMenu(claudePresetsMenu, (preset) => {
+    setPresetsMenuOpen(claudePresetsMenu, claudePresetsBtn, false);
+    void sendClaudeMessage(preset.prompt);
+});
+claudeContextChip?.addEventListener('click', () => toggleAssistantContext('claude'));
+
+// Assistant menu > Ask About Selection / Prompts: open the active assistant's
+// composer (its context chip shows what will be sent).
+async function focusAssistantComposer({ openPresets = false } = {}) {
+    if (activeAiProvider === 'claude') {
+        await toggleClaude(true);
+        claudeInput?.focus();
+        if (openPresets) setPresetsMenuOpen(claudePresetsMenu, claudePresetsBtn, true);
+    } else {
+        await toggleAgent(true);
+        agentInput?.focus();
+        if (openPresets) setPresetsMenuOpen(agentPresetsMenu, agentPresetsBtn, true);
+    }
+    refreshAssistantContextChips();
+}
+
+// Keep the composer chips in step with the editor's cursor and selection.
+for (const type of ['select', 'keyup', 'mouseup', 'focus']) {
+    editor.addEventListener(type, scheduleAssistantContextChips);
+}
+document.addEventListener('selectionchange', () => {
+    if (document.activeElement === editor) scheduleAssistantContextChips();
+});
 claudeApplyMenuBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     const isHidden = claudeApplyMenu.classList.toggle('hidden');
@@ -5989,6 +5994,12 @@ document.addEventListener('click', (event) => {
             claudeApplyMenuBtn.setAttribute('aria-expanded', 'false');
         }
     }
+    for (const [menu, button] of [[claudePresetsMenu, claudePresetsBtn], [agentPresetsMenu, agentPresetsBtn]]) {
+        if (menu && !menu.classList.contains('hidden')
+            && !menu.contains(event.target) && !button?.contains(event.target)) {
+            setPresetsMenuOpen(menu, button, false);
+        }
+    }
     if (agentApplyMenu && !agentApplyMenu.classList.contains('hidden')) {
         if (!agentApplyMenu.contains(event.target) && !agentApplyMenuBtn.contains(event.target)) {
             agentApplyMenu.classList.add('hidden');
@@ -6083,6 +6094,16 @@ document.addEventListener('click', (event) => {
 
         closeMenusOnEscape([
             { menu: toggleAiMenu, button: toggleAiMenuBtn, close: closeAiPickerMenu },
+            {
+                menu: claudePresetsMenu,
+                button: claudePresetsBtn,
+                close: () => setPresetsMenuOpen(claudePresetsMenu, claudePresetsBtn, false)
+            },
+            {
+                menu: agentPresetsMenu,
+                button: agentPresetsBtn,
+                close: () => setPresetsMenuOpen(agentPresetsMenu, agentPresetsBtn, false)
+            },
             {
                 menu: claudeApplyMenu,
                 button: claudeApplyMenuBtn,

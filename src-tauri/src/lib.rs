@@ -450,7 +450,7 @@ fn build_app_menu<R: Runtime, M: Manager<R>>(
     )?;
     let toggle_claude = check_menu_item(manager, MENU_TOGGLE_CLAUDE, "Claude", claude_shown, None)?;
     let toggle_agent = check_menu_item(manager, MENU_TOGGLE_AGENT, "Agent", agent_shown, None)?;
-    let ai_context = menu_item(manager, MENU_AI_CONTEXT, "Send Context", None)?;
+    let ai_context = menu_item(manager, MENU_AI_CONTEXT, "Ask About Selection", None)?;
     let ai_prompts = menu_item(manager, MENU_AI_PROMPTS, "Prompt Presets…", None)?;
     let ai_pull_file = menu_item(manager, MENU_AI_PULL_FILE, "Open Edited File", None)?;
     let ai_apply_clipboard = menu_item(
@@ -1052,6 +1052,18 @@ fn resolve_claude_cwd(
     }
 }
 
+/// How the per-message `<editor_context>` block (see `src/llmContext.ts`) is meant
+/// to be read. Stable guidance lives here so each message only carries the
+/// snapshot itself.
+const EDITOR_CONTEXT_SYSTEM_NOTE: &str = "User messages may begin with an \
+<editor_context> block: a snapshot of the editor when the message was sent \
+(file, section, cursor line, and the selected text with its line range). It \
+is the most current view of what the user is looking at and overrides the \
+file named above. \"This\", \"here\" or \"the selection\" mean the \
+selection, or the cursor's section if nothing is selected. When asked to \
+change the selection, edit only those lines in the file. Do not mention the \
+block itself.";
+
 /// Starts a headless Claude chat in bidirectional `stream-json` mode. A reader
 /// thread forwards each newline-delimited JSON event to the webview on the
 /// `claude-chat` event; user turns are written via `claude_chat_send`. A no-op
@@ -1122,8 +1134,8 @@ fn claude_chat_start(
             "The user is editing the file `{}` in the Lumina Markdown editor. \
 When they say \"this file\", \"this document\", \"the doc\", or give an \
 instruction without naming a file, they mean that file. Read and edit it \
-directly on disk and keep it valid Markdown.",
-            info.file_path
+directly on disk and keep it valid Markdown. {}",
+            info.file_path, EDITOR_CONTEXT_SYSTEM_NOTE
         ));
     }
     // Pasted images are saved under `~/.lumina/image-cache/` (see
@@ -1143,8 +1155,9 @@ directly on disk and keep it valid Markdown.",
         command.arg("--append-system-prompt").arg(format!(
             "The user has the document `{}` open in the Lumina editor. When they \
 say \"this file\", \"this document\", \"the doc\", or paste content without \
-naming a file, they mean that document — read it directly from disk.",
-            doc.to_string_lossy()
+naming a file, they mean that document — read it directly from disk. {}",
+            doc.to_string_lossy(),
+            EDITOR_CONTEXT_SYSTEM_NOTE
         ));
     }
     command.current_dir(&cwd);

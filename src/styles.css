@@ -1651,6 +1651,87 @@ body {
     background: rgba(109, 40, 217, 0.62);
 }
 
+/* Editor-context chip above the composer: shows what rides along with the
+   next message; click to switch it off. The bar below drops its top border
+   so the chip and composer read as one unit. */
+.composer-context-row {
+    display: flex;
+    padding: 0.4rem 0.6rem 0;
+    border-top: 1px solid rgba(91, 33, 182, 0.5);
+    background: rgba(46, 16, 101, 0.55);
+}
+
+.composer-context-row + .claude-input-bar {
+    border-top: 0;
+}
+
+.composer-context-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    max-width: 100%;
+    padding: 0.18rem 0.5rem;
+    border: 1px solid rgba(196, 181, 253, 0.35);
+    border-radius: 999px;
+    background: rgba(76, 29, 149, 0.45);
+    color: #ede9fe;
+    font-size: 0.7rem;
+    line-height: 1.3;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+}
+
+.composer-context-chip:hover {
+    background: rgba(109, 40, 217, 0.55);
+}
+
+.composer-context-icon {
+    flex: 0 0 auto;
+    width: 0.8rem;
+    height: 0.8rem;
+}
+
+.composer-context-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.composer-context-state::before {
+    content: '×';
+    opacity: 0.6;
+}
+
+.composer-context-chip[aria-pressed="false"] {
+    opacity: 0.55;
+    border-style: dashed;
+    background: transparent;
+}
+
+.composer-context-chip[aria-pressed="false"] .composer-context-label {
+    text-decoration: line-through;
+}
+
+.composer-context-chip[aria-pressed="false"] .composer-context-state::before {
+    content: 'off';
+}
+
+#agent-pane .composer-context-row {
+    border-top-color: rgba(21, 94, 117, 0.6);
+    background: rgba(8, 51, 68, 0.55);
+}
+
+#agent-pane .composer-context-chip {
+    border-color: rgba(103, 232, 249, 0.35);
+    background: rgba(14, 116, 144, 0.35);
+    color: #cffafe;
+}
+
+#agent-pane .composer-context-chip:hover {
+    background: rgba(14, 116, 144, 0.55);
+}
+
 .claude-input-bar {
     display: flex;
     align-items: flex-end;
@@ -1952,6 +2033,17 @@ body {
     color: #ffffff;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+}
+
+.claude-bubble-context {
+    margin-top: 0.35rem;
+    padding-top: 0.3rem;
+    border-top: 1px solid rgba(255, 255, 255, 0.2);
+    font-size: 0.68rem;
+    opacity: 0.75;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .claude-bubble-queued {

@@ -197,8 +197,10 @@
                             <option value="plan">Plan (read-only)</option>
                             <option value="bypassPermissions">Bypass all</option>
                         </select>
-                        <button id="claude-send-context-btn" class="claude-action-button claude-action-primary" title="Send file, cursor, and selected text context to Claude">Send Context</button>
-                        <button id="claude-presets-btn" class="claude-action-button" title="Choose a preset Claude prompt">Prompt...</button>
+                        <div class="relative">
+                            <button id="claude-presets-btn" class="claude-action-button" title="One-click prompts (sent with the editor context)" aria-haspopup="menu" aria-expanded="false">Prompts ▾</button>
+                            <div id="claude-presets-menu" class="claude-action-menu hidden" role="menu"></div>
+                        </div>
                         <div class="relative">
                             <button id="claude-apply-menu-btn" class="claude-action-button" title="Apply Claude changes back to Lumina">Apply</button>
                             <div id="claude-apply-menu" class="claude-action-menu hidden">
@@ -212,6 +214,13 @@
                 <div class="flex-1 min-h-0 min-w-0 flex flex-col">
                     <div id="claude-transcript" class="claude-transcript flex-1 min-h-0 min-w-0">
                         <div id="claude-empty" class="claude-empty">Ask Claude about the open document — replies render as formatted chat.</div>
+                    </div>
+                    <div class="composer-context-row shrink-0">
+                        <button id="claude-context-chip" type="button" class="composer-context-chip" aria-pressed="true">
+                            <svg class="composer-context-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6"/></svg>
+                            <span class="composer-context-label">No document</span>
+                            <span class="composer-context-state" aria-hidden="true"></span>
+                        </button>
                     </div>
                     <form id="claude-input-bar" class="claude-input-bar shrink-0">
                         <textarea id="claude-input" class="claude-input" rows="1" spellcheck="false" placeholder="Message Claude…  (Enter to send · Shift+Enter for newline)"></textarea>
@@ -246,8 +255,10 @@
                             <input id="agent-force" type="checkbox" class="agent-force-checkbox" />
                             Force
                         </label>
-                        <button id="agent-send-context-btn" class="claude-action-button claude-action-primary" title="Send file, cursor, and selected text context to Cursor Agent">Send Context</button>
-                        <button id="agent-presets-btn" class="claude-action-button" title="Choose a preset Agent prompt">Prompt...</button>
+                        <div class="relative">
+                            <button id="agent-presets-btn" class="claude-action-button" title="One-click prompts (sent with the editor context)" aria-haspopup="menu" aria-expanded="false">Prompts ▾</button>
+                            <div id="agent-presets-menu" class="claude-action-menu hidden" role="menu"></div>
+                        </div>
                         <div class="relative">
                             <button id="agent-apply-menu-btn" class="claude-action-button" title="Apply Agent changes back to Lumina">Apply</button>
                             <div id="agent-apply-menu" class="claude-action-menu hidden">
@@ -262,6 +273,13 @@
                 <div class="flex-1 min-h-0 min-w-0 flex flex-col">
                     <div id="agent-transcript" class="claude-transcript flex-1 min-h-0 min-w-0">
                         <div id="agent-empty" class="claude-empty">Ask Cursor Agent about your project — replies render as formatted chat.</div>
+                    </div>
+                    <div class="composer-context-row shrink-0">
+                        <button id="agent-context-chip" type="button" class="composer-context-chip" aria-pressed="true">
+                            <svg class="composer-context-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><path d="M14 2v6h6"/></svg>
+                            <span class="composer-context-label">No document</span>
+                            <span class="composer-context-state" aria-hidden="true"></span>
+                        </button>
                     </div>
                     <form id="agent-input-bar" class="claude-input-bar shrink-0">
                         <textarea id="agent-input" class="claude-input" rows="1" spellcheck="false" placeholder="Message Cursor Agent…  (Enter to send · Shift+Enter for newline)"></textarea>
