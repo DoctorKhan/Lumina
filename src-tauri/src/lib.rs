@@ -1,4 +1,5 @@
 mod document_windows;
+mod editor_mcp;
 mod security;
 
 use security::{
@@ -1064,6 +1065,16 @@ selection, or the cursor's section if nothing is selected. When asked to \
 change the selection, edit only those lines in the file. Do not mention the \
 block itself.";
 
+/// The webview's answer to a `lumina-mcp-request` tool call.
+#[tauri::command]
+fn editor_mcp_respond(
+    state: State<'_, editor_mcp::EditorMcpState>,
+    id: u64,
+    result: serde_json::Value,
+) -> Result<(), String> {
+    state.respond(id, result)
+}
+
 /// Starts a headless Claude chat in bidirectional `stream-json` mode. A reader
 /// thread forwards each newline-delimited JSON event to the webview on the
 /// `claude-chat` event; user turns are written via `claude_chat_send`. A no-op
@@ -1073,6 +1084,7 @@ fn claude_chat_start(
     app: AppHandle,
     window: WebviewWindow,
     state: State<'_, TerminalState>,
+    mcp: State<'_, editor_mcp::EditorMcpState>,
     file_path: Option<String>,
     cwd: Option<String>,
     open_file_path: Option<String>,
@@ -1159,6 +1171,27 @@ naming a file, they mean that document — read it directly from disk. {}",
             doc.to_string_lossy(),
             EDITOR_CONTEXT_SYSTEM_NOTE
         ));
+    }
+    // Lumina's editor as an MCP server: live selection, unsaved text, preview
+    // diagnostics, and reviewable edits. Best effort: Claude still works
+    // without it.
+    let forward_to = app.clone();
+    let forward: editor_mcp::Forward = Arc::new(move |id, tool, args| {
+        forward_to
+            .emit(
+                "lumina-mcp-request",
+                serde_json::json!({ "id": id, "tool": tool, "args": args }),
+            )
+            .map_err(|error| error.to_string())
+    });
+    match mcp.ensure_server(window.label(), forward) {
+        Ok(server) => {
+            command.arg("--mcp-config").arg(server.mcp_config());
+            command
+                .arg("--allowedTools")
+                .arg(editor_mcp::allowed_tool_names().join(","));
+        }
+        Err(error) => eprintln!("Lumina editor MCP server unavailable: {error}"),
     }
     command.current_dir(&cwd);
     command.env("PATH", terminal_path());
@@ -3176,6 +3209,7 @@ pub fn run() {
         .manage(TerminalState::default())
         .manage(document_windows::DocumentWindows::default())
         .manage(FileWatchState::default())
+        .manage(editor_mcp::EditorMcpState::default())
         .manage(SourceWatchState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -3209,6 +3243,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            editor_mcp_respond,
             terminal_spawn,
             terminal_write,
             terminal_resize,

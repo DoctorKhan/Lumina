@@ -157,7 +157,9 @@ function renderMermaidBlock(block) {
             block.replaceWith(wrapper);
         } catch (error) {
             const fallback = document.createElement('pre');
-            fallback.className = 'bg-rose-50 text-rose-700 p-3 rounded';
+            // `mermaid-error` + data-error let editor diagnostics find it.
+            fallback.className = 'mermaid-error bg-rose-50 text-rose-700 p-3 rounded';
+            fallback.dataset.error = error?.message || String(error);
             fallback.textContent = `Mermaid render error:\n${error?.message || String(error)}`;
             block.replaceWith(fallback);
         }

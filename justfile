@@ -89,3 +89,7 @@ claude-commit-apply:
 
 _ensure-pnpm:
 	@command -v pnpm >/dev/null 2>&1 || { echo "Missing dependency: pnpm"; echo "Install pnpm: https://pnpm.io/installation"; exit 1; }
+
+# Run the assistant-context evals against the real Claude CLI (costs API usage).
+eval *args:
+    node evals/run.mjs {{args}}

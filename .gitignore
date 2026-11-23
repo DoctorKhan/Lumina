@@ -29,3 +29,4 @@ src-tauri/gen/
 # Editor / IDE
 .idea/
 .vscode/
+evals/results/

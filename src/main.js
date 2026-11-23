@@ -20,6 +20,7 @@
         import { buildEditorContext, contextChipLabel, withEditorContext } from './llmContext.ts';
         import { ASSISTANT_PRESETS } from './assistantPresets.ts';
         import { baselineForTurn, isAssistantEdit } from './assistantEdits.ts';
+        import { runEditorTool } from './editorMcpTools.ts';
 import { compareVersions, isInstallableFromGitHub, parseVersion, selectLatestUpdateTag } from './update.js';
         import {
             createInstallProgressState,
@@ -1547,14 +1548,97 @@ function applyAssistantEdit(file) {
     updateEditorMetrics();
     scheduleDocumentOutlineRefresh();
     void updatePreview();
+    showAssistantEditReview(file.content);
+}
+
+function showAssistantEditReview(afterContent) {
     const baseline = assistantBaseline;
+    if (!baseline) return;
+    const name = currentFilePath ? `"${basename(currentFilePath)}"` : 'the document';
     showDocumentConflictBanner({
         mode: 'ai-edit',
-        message: `${baseline.provider} edited "${basename(file.path)}". The changes are in the editor; keep them or revert to the version before.`,
+        message: `${baseline.provider} edited ${name}. The changes are in the editor; keep them or revert to the version before.`,
         leftContent: baseline.content,
-        rightContent: file.content
+        rightContent: afterContent
     });
 }
+
+// An edit proposed through Lumina's MCP tools: applied to the editor buffer
+// (which may hold unsaved text the file doesn't), saved, and opened for review.
+async function applyAssistantBufferEdit(newContent, provider) {
+    const reviewOpen = documentAlertMode === 'ai-edit';
+    assistantBaseline = baselineForTurn(
+        assistantBaseline,
+        { path: currentFilePath, content: editor.value, provider },
+        reviewOpen
+    );
+    pushEditorHistory();
+    const { selectionStart, selectionEnd, scrollTop } = editor;
+    editor.value = newContent;
+    editor.setSelectionRange(Math.min(selectionStart, newContent.length), Math.min(selectionEnd, newContent.length));
+    editor.scrollTop = scrollTop;
+    markEditorVisualLineMapDirty();
+    if (currentFilePath) {
+        const file = await writeOpenDocument(currentFilePath, newContent);
+        currentFileMtime = file.modifiedMs ?? currentFileMtime;
+        markDocumentPersisted(newContent);
+    } else {
+        syncDocumentDirtyFromContent();
+    }
+    updateEditorMetrics();
+    scheduleDocumentOutlineRefresh();
+    void updatePreview();
+    showAssistantEditReview(newContent);
+}
+
+async function collectPreviewDiagnostics() {
+    // Lazy diagrams only show their errors once rendered.
+    await flushPendingMermaid(preview);
+    const lineOf = (element) => {
+        const line = previewLineForElement(element);
+        return line == null ? null : line + 1;
+    };
+    const problems = [];
+    for (const element of preview.querySelectorAll('pre.mermaid-error')) {
+        problems.push({ kind: 'mermaid', line: lineOf(element), message: element.dataset.error || element.textContent || '' });
+    }
+    for (const element of preview.querySelectorAll('.katex-error')) {
+        problems.push({
+            kind: 'math',
+            line: lineOf(element),
+            message: element.getAttribute('title') || 'KaTeX could not parse this expression',
+            source: element.textContent || ''
+        });
+    }
+    return problems;
+}
+
+const editorToolHost = {
+    snapshot: () => ({
+        filePath: currentFilePath,
+        text: editor.value,
+        selectionStart: editor.selectionStart,
+        selectionEnd: editor.selectionEnd,
+        dirty: isDocumentDirty()
+    }),
+    diagnostics: collectPreviewDiagnostics,
+    applyEdit: (text) => applyAssistantBufferEdit(text, 'Claude')
+};
+
+// Tool calls from Claude via Lumina's editor MCP server (see editor_mcp.rs).
+void listen('lumina-mcp-request', async (event) => {
+    const { id, tool, args } = event.payload || {};
+    if (typeof id !== 'number') return;
+    let result;
+    try {
+        result = await runEditorTool(String(tool || ''), args, editorToolHost);
+    } catch (error) {
+        result = { content: [{ type: 'text', text: `Lumina error: ${error?.message || error}` }], isError: true };
+    }
+    try {
+        await invoke('editor_mcp_respond', { id, result });
+    } catch (_) { /* the call timed out on the Rust side */ }
+});
 
 function keepAssistantEdit() {
     const provider = assistantBaseline?.provider || 'the assistant';
@@ -1573,6 +1657,7 @@ async function revertAssistantEdit() {
     editor.value = baseline.content;
     markEditorVisualLineMapDirty();
     try {
+        if (!currentFilePath) throw new Error('unsaved document');
         const file = await writeOpenDocument(currentFilePath, baseline.content);
         currentFileMtime = file.modifiedMs ?? currentFileMtime;
         markDocumentPersisted(baseline.content);

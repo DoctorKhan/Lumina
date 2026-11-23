@@ -49,6 +49,17 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-11-23: Assistant integration. Every message carries an `<editor_context>`
+  snapshot (`src/llmContext.ts`, chip above each composer), the buffer is saved
+  before each turn, assistant edits open a diff review with Keep / Revert
+  (`src/assistantEdits.ts`), and Claude gets Lumina's editor as an MCP server
+  (`src-tauri/src/editor_mcp.rs` + `src/editorMcpTools.ts`: editor state,
+  unsaved text, preview diagnostics, reviewable edits). `just eval` runs the real
+  Claude CLI against fixture scenarios (`evals/`): legacy 0/5 vs context 15/15.
+
+- 2026-11-21: Preview renders the whole document (windowed preview removed);
+  Mermaid diagrams render lazily as they scroll into view.
+
 - 2026-11-20: Native document tabs. Each document is its own window grouped into
   macOS tabs (`src-tauri/src/document_windows.rs`); terminals, assistants, and
   file watchers are per window (`WindowSession`), and events are sent with
