@@ -125,6 +125,22 @@ import {
         const preview = document.getElementById('preview');
         const documentOutline = document.getElementById('document-outline');
         const documentOutlineList = document.getElementById('document-outline-list');
+        const documentOutlineCount = document.getElementById('document-outline-count');
+        // Up/Down/Home/End move between outline entries (Enter/Space activate).
+        documentOutlineList?.addEventListener('keydown', (event) => {
+            const items = [...documentOutlineList.querySelectorAll('.document-outline-item')];
+            const index = items.indexOf(document.activeElement);
+            if (index < 0) return;
+            const target = {
+                ArrowDown: Math.min(items.length - 1, index + 1),
+                ArrowUp: Math.max(0, index - 1),
+                Home: 0,
+                End: items.length - 1
+            }[event.key];
+            if (target == null) return;
+            event.preventDefault();
+            items[target].focus();
+        });
         const toggleOutlineBtn = document.getElementById('toggle-outline-btn');
         const charCount = document.getElementById('char-count');
         const editorPerfPanel = document.getElementById('editor-perf-panel');
@@ -819,7 +835,10 @@ const maxRecentFilePaths = 10;
             const items = documentOutlineList?.querySelectorAll('.document-outline-item');
             if (!items?.length) return;
             items.forEach((item, index) => {
-                item.classList.toggle('is-active', index === activeIndex);
+                const active = index === activeIndex;
+                item.classList.toggle('is-active', active);
+                if (active) item.setAttribute('aria-current', 'location');
+                else item.removeAttribute('aria-current');
             });
             items[activeIndex]?.scrollIntoView({ block: 'nearest' });
         }
@@ -850,12 +869,23 @@ const maxRecentFilePaths = 10;
 
             const activeIndex = outlineState.activeIndex;
             const fragment = document.createDocumentFragment();
+            // Indent relative to the shallowest heading, so a document whose
+            // top level is ## doesn't start everything one step in.
+            const topLevel = Math.min(...headings.map((heading) => heading.level));
+            if (documentOutlineCount) {
+                documentOutlineCount.textContent = String(headings.length);
+            }
             headings.forEach((heading, index) => {
                 const item = document.createElement('button');
                 item.type = 'button';
                 item.className = 'document-outline-item';
-                if (index === activeIndex) item.classList.add('is-active');
-                item.style.setProperty('--outline-level', String(heading.level));
+                if (index === activeIndex) {
+                    item.classList.add('is-active');
+                    item.setAttribute('aria-current', 'location');
+                }
+                const depth = Math.min(5, heading.level - topLevel);
+                item.dataset.depth = String(depth);
+                item.style.setProperty('--outline-depth', String(depth));
                 item.textContent = heading.title;
                 item.title = heading.title;
                 item.addEventListener('click', () => {
@@ -867,10 +897,10 @@ const maxRecentFilePaths = 10;
                     documentOutlineList
                         ?.querySelectorAll('.document-outline-item')
                         .forEach((el, itemIndex) => {
-                            el.classList.toggle(
-                                'is-active',
-                                itemIndex === outlineState.activeIndex
-                            );
+                            const active = itemIndex === outlineState.activeIndex;
+                            el.classList.toggle('is-active', active);
+                            if (active) el.setAttribute('aria-current', 'location');
+                            else el.removeAttribute('aria-current');
                         });
                     documentOutlineList
                         ?.querySelector('.document-outline-item.is-active')

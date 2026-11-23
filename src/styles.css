@@ -963,8 +963,10 @@ body {
 }
 
 .document-outline {
-    flex: 0 0 11rem;
+    flex: 0 0 14rem;
     max-width: 40%;
+    display: flex;
+    flex-direction: column;
     border-right: 1px solid #e2e8f0;
     background: #f8fafc;
     overflow-y: auto;
@@ -972,33 +974,108 @@ body {
     scrollbar-color: #cbd5e1 transparent;
 }
 
+.document-outline-header {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.9rem 1rem 0.55rem;
+    background: linear-gradient(#f8fafc 75%, rgba(248, 250, 252, 0));
+}
+
+.document-outline-heading {
+    font-size: 0.68rem;
+    font-weight: 650;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #64748b;
+}
+
+.document-outline-count {
+    font-size: 0.68rem;
+    font-variant-numeric: tabular-nums;
+    color: #94a3b8;
+}
+
 .document-outline-list {
     list-style: none;
     margin: 0;
-    padding: 0.75rem 0;
+    padding: 0 0.5rem 1rem;
 }
 
+/* --outline-depth is the heading level relative to the document's top level
+   (0 = top). Nested items get a guide line, like a table of contents. */
 .document-outline-item {
-    display: block;
+    --indent: calc(var(--outline-depth, 0) * 0.85rem);
+    position: relative;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
     width: 100%;
     border: 0;
+    border-radius: 0.375rem;
     background: transparent;
     text-align: left;
-    font-size: 0.75rem;
-    line-height: 1.35;
+    font-size: 0.78rem;
+    line-height: 1.4;
     color: #475569;
-    padding: 0.35rem 0.75rem 0.35rem calc(0.75rem + (var(--outline-level, 1) - 1) * 0.65rem);
+    padding: 0.32rem 0.6rem 0.32rem calc(0.6rem + var(--indent));
     cursor: pointer;
+    /* Keep scrollIntoView clear of the sticky "Contents" header. */
+    scroll-margin-top: 2.6rem;
+    transition: background-color 120ms ease, color 120ms ease;
 }
 
-.document-outline-item:hover,
-.document-outline-item.is-active {
-    background: rgba(14, 165, 233, 0.12);
+.document-outline-item[data-depth="0"] {
+    font-weight: 600;
+    color: #1e293b;
+    margin-top: 0.35rem;
+}
+
+.document-outline-list > li:first-child .document-outline-item[data-depth="0"] {
+    margin-top: 0;
+}
+
+.document-outline-item[data-depth="2"],
+.document-outline-item[data-depth="3"],
+.document-outline-item[data-depth="4"],
+.document-outline-item[data-depth="5"] {
+    font-size: 0.74rem;
+    color: #64748b;
+}
+
+.document-outline-item:not([data-depth="0"])::before {
+    content: '';
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: calc(0.6rem + var(--indent) - 0.5rem);
+    border-left: 1px solid #e2e8f0;
+}
+
+.document-outline-item:hover {
+    background: #eef2f7;
     color: #0f172a;
 }
 
 .document-outline-item.is-active {
+    background: #e0e7ff;
+    color: #312e81;
     font-weight: 600;
+}
+
+.document-outline-item.is-active::before {
+    content: '';
+    position: absolute;
+    top: 0.3rem;
+    bottom: 0.3rem;
+    left: 0;
+    border-left: 3px solid #6366f1;
+    border-radius: 2px;
 }
 
 .preview-outline-toggle[aria-pressed="true"] {
