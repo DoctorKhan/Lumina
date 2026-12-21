@@ -42,10 +42,9 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## 2. Known issues
 
-- [ ] Preview can't show images next to the document (`![](diagram.png)`): relative
-      `src` resolves against the app origin, and the CSP `img-src` only allows
-      `'self' data: blob:`. Needs Tauri's asset protocol (`convertFileSrc`) scoped
-      to the open document's folder, plus the CSP updated to allow `asset:`.
+- [x] Preview can't show images next to the document (`![](diagram.png)`):
+      document-relative image paths now use Tauri's asset protocol through
+      `convertFileSrc`, and the CSP allows asset-protocol images (2026-12-15).
 
 ## Done
 

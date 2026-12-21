@@ -58,6 +58,7 @@ import {
             splitYamlFrontmatter
         } from './previewFrontmatter.js';
         import { sanitizePreviewHtml } from './previewSanitize.js';
+        import { resolvePreviewImages } from './previewImages.ts';
         import {
             lineNumberFromPreviewFragment,
             resolvePreviewDocumentLink
@@ -2219,6 +2220,7 @@ async function openRecentFile(recentIndex = null) {
                 html = renderFrontmatterHtml(metadata) + html;
             }
             element.innerHTML = sanitizePreviewHtml(html);
+            if (element === preview) resolvePreviewImages(element, currentFilePath);
             await highlightCodeBlocksIn(element);
             await renderMermaidInPreview(
                 element,
