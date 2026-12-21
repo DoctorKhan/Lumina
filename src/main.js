@@ -14,6 +14,7 @@
         import { relaunch } from '@tauri-apps/plugin-process';
         import { open as openDialog, save as saveDialog, message as messageDialog, ask as askDialog } from '@tauri-apps/plugin-dialog';
         import { updateCheckDialog } from './updateCheckDialog.ts';
+        import { installPreparedUpdate, prepareUpdate, updateBadge } from './appUpdate.ts';
         import { createOwnWriteTracker } from './ownWrites.ts';
         import { SourceEditor } from './sourceEditor.ts';
         import { blockLines, collectBlockElements, relexProse, renderBlocks } from './previewBlocks.ts';
@@ -2646,9 +2647,13 @@ ${preview.outerHTML}
             updateStatus.scrollIntoView({ block: 'nearest', inline: 'nearest' });
         }
 
-function showInstallUpdateBadge(tagName) {
-    installUpdateBadge.textContent = `Install ${tagName}`;
-    installUpdateBadge.title = `Install Lumina ${tagName}`;
+let preparedUpdateTag = null;
+
+function showInstallUpdateBadge(tagName, stage = 'manual') {
+    const { label, title } = updateBadge(tagName, stage);
+    installUpdateBadge.textContent = label;
+    installUpdateBadge.title = title;
+    installUpdateBadge.disabled = stage === 'preparing';
     installUpdateBadge.classList.remove('hidden');
 }
 
@@ -3182,8 +3187,8 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                 if (isInstallableFromGitHub(latestTag, currentVersion)) {
                     latestReleaseTag = latestTag;
                     if (versionCmp > 0) {
-                        showInstallUpdateBadge(latestTag);
                         setUpdateStatus(`Update available: ${latestTag} (${source})`);
+                        void prepareDetectedUpdate(latestTag);
                         return true;
                     }
                     if (!background) {
@@ -3217,6 +3222,36 @@ async function checkForUpdate({ background = false, force = false } = {}) {
             })();
 
             return updateCheckPromise;
+        }
+
+        // Downloads a new version in the background; the badge follows along.
+        async function prepareDetectedUpdate(tag) {
+            showInstallUpdateBadge(tag, 'preparing');
+            const stage = await prepareUpdate(tag);
+            preparedUpdateTag = stage === 'ready' ? tag : null;
+            if (latestReleaseTag !== tag) return;
+            showInstallUpdateBadge(tag, stage);
+            if (stage === 'ready') setUpdateStatus(`Lumina ${tag} is ready. Restart to update.`);
+        }
+
+        // Returns false when the update has to go through the installer instead.
+        async function installPreparedAndRelaunch(tag) {
+            const restart = await askDialog(
+                `Lumina will restart to finish updating to ${tag}. Open files are saved first; ` +
+                    'save any untitled documents before you continue.',
+                { title: 'Restart to Update', kind: 'info', okLabel: 'Restart', cancelLabel: 'Later' }
+            );
+            if (!restart) return true;
+            await flushDocumentPersistence();
+            try {
+                await installPreparedUpdate(tag);
+            } catch (error) {
+                preparedUpdateTag = null;
+                setUpdateStatus(`Couldn't install the downloaded update: ${error?.message || error}`);
+                return false;
+            }
+            await relaunch();
+            return true;
         }
 
         async function runUpdateCheckFromMenu() {
@@ -3281,6 +3316,13 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                 const url = releasePageUrl(latestReleaseTag);
                 setUpdateStatus(`Download Lumina ${latestReleaseTag} from the release page.`);
                 invoke('open_external_url', { url }).catch(() => window.open(url, '_blank'));
+                return;
+            }
+
+            if (
+                preparedUpdateTag === latestReleaseTag &&
+                (await installPreparedAndRelaunch(latestReleaseTag))
+            ) {
                 return;
             }
 
@@ -7157,6 +7199,14 @@ document.addEventListener('click', (event) => {
         }
 
         void bootstrap();
+
+        // Look again now and then: Lumina often stays open for days, and a new
+        // release's download only appears once its build finishes.
+        const updateCheckIntervalMs = 60 * 60 * 1000;
+        setInterval(() => {
+            if (preparedUpdateTag) return;
+            void checkForUpdate({ background: true });
+        }, updateCheckIntervalMs);
 
         window.addEventListener('blur', () => {
             void flushDocumentPersistence();

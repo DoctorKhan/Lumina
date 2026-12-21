@@ -48,6 +48,10 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-12-21: Background updates on macOS. A new release is downloaded and checked
+  in the background (`src-tauri/src/app_update.rs`, `src/appUpdate.ts`); the badge
+  then says "Restart to update". Without a download it falls back to `install.sh`.
+
 - 2026-12-21: Large documents. The source pane is CodeMirror behind
   `src/sourceEditor.ts` (replaces the textarea, its measuring mirrors and the
   snapshot undo stack). `src/markedBlockGuards.ts` stops WebKit rescanning the

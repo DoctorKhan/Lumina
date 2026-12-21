@@ -1,3 +1,4 @@
+mod app_update;
 mod document_windows;
 mod editor_mcp;
 mod security;
@@ -3211,6 +3212,7 @@ pub fn run() {
         .manage(FileWatchState::default())
         .manage(editor_mcp::EditorMcpState::default())
         .manage(SourceWatchState::default())
+        .manage(app_update::UpdateLock::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
@@ -3280,6 +3282,8 @@ pub fn run() {
             open_external_url,
             current_checkout_install_info,
             latest_lumina_repo_tag,
+            app_update::prepare_update,
+            app_update::install_prepared_update,
             app_version_label,
             source_dir_info,
             git_status,
