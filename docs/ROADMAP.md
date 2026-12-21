@@ -48,6 +48,15 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-12-21: Large documents. The source pane is CodeMirror behind
+  `src/sourceEditor.ts` (replaces the textarea, its measuring mirrors and the
+  snapshot undo stack). `src/markedBlockGuards.ts` stops WebKit rescanning the
+  whole document per paragraph; `test/webkit-speed.test.js` guards it, since Node
+  doesn't show the problem. `src/previewBlocks.ts` maps preview elements to exact
+  source lines and re-lexes only the edited prose. Find drives both panes at any
+  size (`src/findMatches.ts`, `src/previewFind.ts`). CSS `content-visibility` was
+  left out: relayout is ~13 ms, and it would make scroll-sync positions estimates.
+
 - 2026-11-23: Assistant integration. Every message carries an `<editor_context>`
   snapshot (`src/llmContext.ts`, chip above each composer), the buffer is saved
   before each turn, assistant edits open a diff review with Keep / Revert

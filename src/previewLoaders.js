@@ -3,6 +3,7 @@
  * Mermaid, KaTeX, and highlight.js stay lazy so they only load when needed.
  */
 import { marked, Renderer } from 'marked';
+import { blockGuardTokenizer } from './markedBlockGuards.ts';
 import { mayNeedKatex } from './previewMathHeuristic.js';
 import { sanitizePreviewHtml } from './previewSanitize.js';
 
@@ -26,7 +27,7 @@ marked.setOptions({
     breaks: false,
     gfm: true
 });
-marked.use({ renderer });
+marked.use({ renderer, tokenizer: blockGuardTokenizer });
 
 export { marked, mayNeedKatex };
 

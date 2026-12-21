@@ -286,9 +286,7 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   // rather than estimating a block index proportionally (which drifted on
   // documents with unevenly sized blocks).
   assert.match(main, /function rebuildPreviewLineMap/);
-  assert.match(main, /splitYamlFrontmatter\(editor\.value\)/);
-  assert.match(main, /marked\.lexer\(markdownBody\)/);
-  assert.match(main, /function rebuildEditorVisualLineMapIfNeeded/);
+  assert.match(main, /from '\.\/previewBlocks\.ts'/);
   // Preview edits patch only the changed top-level blocks (diffing lexer
   // tokens) instead of rebuilding the whole document on every keystroke.
   assert.match(main, /function tryIncrementalPreviewRender/);
@@ -296,22 +294,16 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   assert.match(main, /diffTokenRange/);
   // The incremental fast path must keep a correct full-render fallback.
   assert.match(main, /handledIncrementally/);
-  assert.match(css, /\.editor-scroll-measure/);
   assert.doesNotMatch(main, /lineRatio \* \(blocks\.length - 1\)/);
   assert.doesNotMatch(main, /editor\.scrollTop \/ lineHeight/);
   assert.match(main, /function revealMatchAtCursor/);
-  assert.match(main, /function measureEditorOffsetTop/);
   assert.match(main, /function applyPreviewFindHighlights/);
-  assert.match(main, /function updateFindActiveVisual/);
-  assert.match(main, /find-active/);
-  assert.match(css, /\.editor-input-wrap\.find-active #editor/);
-  // Large docs skip the highlight mirror, so the textarea text must not go
-  // transparent for them (it left the editor blank during find).
-  assert.match(main, /hasMatches\s*&& shouldUseHeavyFindHighlights\(editor\.value\.length\)/);
-  assert.match(css, /find-active:has\(\.editor-highlight-layer:empty\)/);
-  // Large-doc scroll maps account for soft wrap; explicit jumps measure
-  // exactly and their own scroll event doesn't re-sync the preview.
-  assert.match(main, /hardLineRowStarts\(value, editorWrapColumns\(\)\)/);
+  // The source pane is CodeMirror: it only lays out visible lines, so typing
+  // and find work the same at any document size.
+  assert.match(main, /const editor = new SourceEditor\(/);
+  assert.match(html, /<div id="editor" class="source-editor">/);
+  assert.doesNotMatch(html, /<textarea id="editor"/);
+  assert.match(css, /\.cm-find-current/);
   assert.match(main, /const jumpEcho = editor\.scrollTop === editorScrollTopSyncedByJump/);
   assert.match(css, /preview-find-match/);
   assert.match(main, /function toggleFindOption/);
@@ -365,7 +357,6 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   assert.doesNotMatch(previewScrollHandler[1], /updatePreview\s*\(/);
   assert.match(main, /function scheduleFindRefresh/);
   assert.match(main, /findRefreshDebounceMsForSize/);
-  assert.match(main, /shouldUseHeavyFindHighlights/);
   assert.match(main, /flushScheduledFindRefresh/);
   assert.match(main, /editorMetricsDebounceMsForSize/);
   assert.match(main, /countWords/);

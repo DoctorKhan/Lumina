@@ -15,7 +15,10 @@
         import { open as openDialog, save as saveDialog, message as messageDialog, ask as askDialog } from '@tauri-apps/plugin-dialog';
         import { updateCheckDialog } from './updateCheckDialog.ts';
         import { createOwnWriteTracker } from './ownWrites.ts';
-        import { hardLineRowStarts } from './editorWrapEstimate.ts';
+        import { SourceEditor } from './sourceEditor.ts';
+        import { blockLines, collectBlockElements, relexProse, renderBlocks } from './previewBlocks.ts';
+        import { nextMatchIndex, previousMatchIndex, previewTargetForMatch } from './findMatches.ts';
+        import { clearPreviewFind, highlightPreviewFind } from './previewFind.ts';
         import { closeMenusOnEscape, makeKeyboardSplitter } from './uiAccessibility.ts';
         import { buildEditorContext, contextChipLabel, withEditorContext } from './llmContext.ts';
         import { ASSISTANT_PRESETS } from './assistantPresets.ts';
@@ -96,15 +99,12 @@ import {
         import {
             countWords,
             editorDirtyUiDebounceMsForSize,
-            editorHistoryDebounceMsForSize,
-            editorHistoryLimitForSize,
             editorMetricsDebounceMsForSize,
             findRefreshDebounceMsForSize,
             isLargeDocument,
             outlineRefreshDebounceMsForSize,
             DEFAULT_LINE_HEIGHT_PX,
-            previewInputDebounceMsForSize,
-            shouldUseHeavyFindHighlights
+            previewInputDebounceMsForSize
         } from './largeDocument.js';
         import {
             collectDocumentHeadings
@@ -126,7 +126,9 @@ import {
         import { Unicode11Addon } from '@xterm/addon-unicode11';
         import '@xterm/xterm/css/xterm.css';
 
-        const editor = document.getElementById('editor');
+        const editor = new SourceEditor(document.getElementById('editor'), {
+            placeholder: 'Start typing your masterpiece...'
+        });
         const preview = document.getElementById('preview');
         const documentOutline = document.getElementById('document-outline');
         const documentOutlineList = document.getElementById('document-outline-list');
@@ -201,12 +203,6 @@ const findInputWrap = findInput.closest('.find-input-wrap');
 const findOptCaseBtn = document.getElementById('find-opt-case');
 const findOptWordBtn = document.getElementById('find-opt-word');
 const findOptRegexBtn = document.getElementById('find-opt-regex');
-const editorHighlightLayer = document.getElementById('editor-highlight-layer');
-const editorInputWrap = editorHighlightLayer?.parentElement;
-const editorScrollMeasure = document.createElement('div');
-editorScrollMeasure.className = 'editor-scroll-measure p-6 leading-relaxed';
-editorScrollMeasure.setAttribute('aria-hidden', 'true');
-editorInputWrap?.appendChild(editorScrollMeasure);
         const fileInput = document.getElementById('file-input');
         const filenameDisplay = document.getElementById('filename-display');
 const filenameName = document.getElementById('filename-name');
@@ -436,7 +432,7 @@ const maxRecentFilePaths = 10;
 
         const initialValue = exampleMarkdown;
 
-        editor.value = initialValue;
+        editor.load(initialValue);
         let lastPersistedContent = editor.value;
         let documentDirtyFlag = false;
         let editorEditGeneration = 0;
@@ -535,7 +531,6 @@ const maxRecentFilePaths = 10;
                 gen: editorEditGeneration
             });
             scheduleEditorMetrics();
-            scheduleEditorHistory();
             refreshFindHighlights({ source: 'editor-input' });
             scheduleInputPreviewRender();
             scheduleDocumentPersistence();
@@ -551,97 +546,37 @@ const maxRecentFilePaths = 10;
             });
         }
 
-        let editorHistory = [];
-        let editorHistoryIndex = -1;
-        let restoringEditorHistory = false;
-        let editorHistoryTimeout = null;
         let dirtyIndicatorTimer = null;
 
-        function editorSnapshot() {
-            return {
-                value: editor.value,
-                selectionStart: editor.selectionStart,
-                selectionEnd: editor.selectionEnd,
-                generation: editorEditGeneration
-            };
-        }
 
-        function resetEditorHistory() {
-            editorHistory = [editorSnapshot()];
-            editorHistoryIndex = 0;
-            clearTimeout(editorHistoryTimeout);
-        }
 
+        /** Makes the next programmatic edit its own undo step. */
         function pushEditorHistory() {
-            if (restoringEditorHistory) return;
-
-            const end = perf.startSpan('editor.history.push', {
-                chars: editor.value.length,
-                gen: editorEditGeneration
-            });
-            const snapshot = editorSnapshot();
-            const current = editorHistory[editorHistoryIndex];
-            if (
-                current?.generation === snapshot.generation &&
-                current.selectionStart === snapshot.selectionStart &&
-                current.selectionEnd === snapshot.selectionEnd
-            ) {
-                end({ skipped: true });
-                return;
-            }
-
-            editorHistory = editorHistory.slice(0, editorHistoryIndex + 1);
-            editorHistory.push(snapshot);
-
-            if (editorHistory.length > editorHistoryLimitForSize(editor.value.length)) {
-                editorHistory.shift();
-            }
-
-            editorHistoryIndex = editorHistory.length - 1;
-            end({ depth: editorHistory.length });
+            editor.startUndoStep();
         }
 
-        function scheduleEditorHistory() {
-            clearTimeout(editorHistoryTimeout);
-            editorHistoryTimeout = setTimeout(
-                pushEditorHistory,
-                editorHistoryDebounceMsForSize(editor.value.length)
-            );
-        }
 
-        function restoreEditorHistory(index) {
-            const snapshot = editorHistory[index];
-            if (!snapshot) return false;
 
-            restoringEditorHistory = true;
-            editor.value = snapshot.value;
-            editor.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
-            editorEditGeneration = snapshot.generation ?? editorEditGeneration;
-            editorHistoryIndex = index;
-            restoringEditorHistory = false;
+        function undoEditor() {
+            if (!editor.undo()) return false;
             syncDocumentDirtyFromContent();
-            schedulePreviewUpdate();
             return true;
         }
 
-        function undoEditor() {
-            clearTimeout(editorHistoryTimeout);
-            pushEditorHistory();
-            return restoreEditorHistory(editorHistoryIndex - 1);
-        }
-
         function redoEditor() {
-            clearTimeout(editorHistoryTimeout);
-            return restoreEditorHistory(editorHistoryIndex + 1);
+            if (!editor.redo()) return false;
+            syncDocumentDirtyFromContent();
+            return true;
         }
 
-        resetEditorHistory();
 
         let previewPipelineBusy = false;
         let previewPipelinePending = false;
         let previewInputDebounceTimer = null;
         /** Editor scrollTop set by an outline/find jump that already synced the preview. */
         let editorScrollTopSyncedByJump = null;
+        /** Until then, scrolling is the editor settling on the jump target. */
+        let editorJumpSettlesAt = 0;
         let previewInputIdleHandle = null;
         let lastInputRenderedSource = null;
         const previewInputIdleTimeoutMs = 1000;
@@ -695,6 +630,11 @@ const maxRecentFilePaths = 10;
         // DOM is replaced out from under the cache.
         let prevPreviewNormalized = null;
         let prevPreviewTokens = null;
+        let prevPreviewFrontmatter = '';
+        // Per token: its rendered element (null if it renders to nothing) and
+        // the source lines it covers.
+        let previewBlockElements = [];
+        let previewBlockLines = [];
 
         let previewOpenIdleHandle = null;
 
@@ -719,7 +659,9 @@ const maxRecentFilePaths = 10;
                     });
                 });
             } else {
-                requestAnimationFrame(run);
+                // WebKit has no requestIdleCallback, and work done inside the
+                // frame callback would hold back the paint of the text itself.
+                requestAnimationFrame(() => setTimeout(run, 0));
             }
         }
 
@@ -1194,15 +1136,10 @@ const maxRecentFilePaths = 10;
         });
 
         function setEditorContent(content, label, fullPath = '') {
-            editor.value = content;
+            editor.load(content);
             editorEditGeneration = 0;
-            // Assigning .value moves the caret to the end; reset it so a
-            // subsequent focus() doesn't scroll the textarea to the bottom.
-            editor.setSelectionRange(0, 0);
-            editor.scrollTop = 0;
             setFilenameLabel(label, fullPath);
             charCount.textContent = `${content.length.toLocaleString()} chars`;
-            resetEditorHistory();
             syncDocumentDirtyFromContent();
             schedulePreviewUpdate({ preferIdle: true });
             scheduleDocumentOutlineRefresh();
@@ -1545,7 +1482,6 @@ function applyAssistantEdit(file) {
     editor.setSelectionRange(Math.min(selectionStart, length), Math.min(selectionEnd, length));
     editor.scrollTop = scrollTop;
     markDocumentPersisted(file.content);
-    markEditorVisualLineMapDirty();
     updateEditorMetrics();
     scheduleDocumentOutlineRefresh();
     void updatePreview();
@@ -1578,7 +1514,6 @@ async function applyAssistantBufferEdit(newContent, provider) {
     editor.value = newContent;
     editor.setSelectionRange(Math.min(selectionStart, newContent.length), Math.min(selectionEnd, newContent.length));
     editor.scrollTop = scrollTop;
-    markEditorVisualLineMapDirty();
     if (currentFilePath) {
         const file = await writeOpenDocument(currentFilePath, newContent);
         currentFileMtime = file.modifiedMs ?? currentFileMtime;
@@ -1656,7 +1591,6 @@ async function revertAssistantEdit() {
     }
     pushEditorHistory();
     editor.value = baseline.content;
-    markEditorVisualLineMapDirty();
     try {
         if (!currentFilePath) throw new Error('unsaved document');
         const file = await writeOpenDocument(currentFilePath, baseline.content);
@@ -2212,15 +2146,16 @@ async function openRecentFile(recentIndex = null) {
                 normalizeMathBlocks(body)
             );
             const protectedValue = extractMathForMarkdown(normalizedValue);
-            let html = restoreMathFromMarkdownHtml(
-                marked.parse(protectedValue.markdown),
-                protectedValue.math
-            );
+            const tokens = marked.lexer(protectedValue.markdown);
+            let html = restoreMathFromMarkdownHtml(renderBlocks(tokens), protectedValue.math);
             if (metadata) {
                 html = renderFrontmatterHtml(metadata) + html;
             }
             element.innerHTML = sanitizePreviewHtml(html);
-            if (element === preview) resolvePreviewImages(element, currentFilePath);
+            const elements = collectBlockElements(element, tokens.length);
+            if (element === preview || element.dataset.previewPatch) {
+                resolvePreviewImages(element, currentFilePath);
+            }
             await highlightCodeBlocksIn(element);
             await renderMermaidInPreview(
                 element,
@@ -2230,6 +2165,14 @@ async function openRecentFile(recentIndex = null) {
             );
             await applyKatexToPreview(element, normalizedValue);
             restoreLiteralDollars(element);
+            return {
+                tokens,
+                elements,
+                math: protectedValue.math,
+                // Math and escaped dollars are swapped for placeholders, so only
+                // plain documents can reuse these tokens as the source's own.
+                plain: protectedValue.markdown === normalizedValue
+            };
         }
 
         // Convert protected escaped-dollar sentinels back to literal `$`. Runs
@@ -2260,9 +2203,7 @@ async function openRecentFile(recentIndex = null) {
         // active find overlay) declines the fast path.
         async function tryIncrementalPreviewRender(normalizedValue) {
             if (
-                prevPreviewTokens == null ||
                 prevPreviewNormalized == null ||
-                findBarVisible ||
                 normalizedValue.includes('```mermaid') ||
                 // Link reference definitions are resolved across the whole
                 // document, so re-parsing an isolated block could drop them.
@@ -2271,14 +2212,16 @@ async function openRecentFile(recentIndex = null) {
                 return false;
             }
 
+            let oldTokens;
             let newTokens;
             try {
-                newTokens = marked.lexer(normalizedValue);
+                oldTokens = prevPreviewTokens ?? marked.lexer(prevPreviewNormalized);
+                newTokens =
+                    relexProse(oldTokens, prevPreviewNormalized, normalizedValue) ??
+                    marked.lexer(normalizedValue);
             } catch {
                 return false;
             }
-
-            const oldTokens = prevPreviewTokens;
             if (!tokensAreDomMappable(oldTokens) || !tokensAreDomMappable(newTokens)) {
                 return false;
             }
@@ -2287,40 +2230,38 @@ async function openRecentFile(recentIndex = null) {
             const { prefix, suffix } = diffTokenRange(oldTokens, newTokens);
 
             // Whole document changed: no savings over a full render.
+            if (prefix + suffix === 0) return false;
+
+            // Verify the cache still matches the live DOM before mutating it.
+            const oldElements = previewBlockElements;
             if (
-                oldTokens.length - prefix - suffix === oldTokens.length &&
-                newTokens.length - prefix - suffix === newTokens.length
+                oldElements.length !== oldTokens.length ||
+                oldElements.some((el, index) =>
+                    el
+                        ? el.parentElement !== preview
+                        : countElementTokens(oldTokens, index, index + 1) !== 0
+                )
             ) {
                 return false;
             }
 
-            const children = preview.children;
-            // Verify the cache still matches the live DOM before mutating it.
-            if (countElementTokens(oldTokens, 0, oldTokens.length) !== children.length) {
-                return false;
-            }
-
-            const domSkip = countElementTokens(newTokens, 0, prefix);
-            const oldRemove = countElementTokens(oldTokens, prefix, oldTokens.length - suffix);
-            const changedTokens = newTokens.slice(prefix, newTokens.length - suffix);
-            const sliceRaw = changedTokens.map((token) => token.raw).join('');
-
             // Render just the changed blocks through the shared pipeline in a
             // detached container, then splice the resulting nodes into place.
+            const changedTokens = newTokens.slice(prefix, newTokens.length - suffix);
             const scratch = document.createElement('div');
-            await renderMarkdownInto(scratch, sliceRaw);
-            const newNodes = Array.from(scratch.children);
+            scratch.dataset.previewPatch = 'true';
+            const patch = await renderMarkdownInto(
+                scratch,
+                changedTokens.map((token) => token.raw).join('')
+            );
+            if (patch.tokens.length !== changedTokens.length) return false;
 
-            for (let i = 0; i < oldRemove; i += 1) {
-                const child = children[domSkip];
-                if (!child) break;
-                child.remove();
-            }
-            const anchor = children[domSkip] || null;
-            for (const node of newNodes) {
-                preview.insertBefore(node, anchor);
-            }
+            const suffixElements = oldElements.slice(oldElements.length - suffix);
+            const anchor = suffixElements.find(Boolean) ?? null;
+            for (const el of oldElements.slice(prefix, oldElements.length - suffix)) el?.remove();
+            for (const el of patch.elements) if (el) preview.insertBefore(el, anchor);
 
+            previewBlockElements = [...oldElements.slice(0, prefix), ...patch.elements, ...suffixElements];
             prevPreviewTokens = newTokens;
             prevPreviewNormalized = normalizedValue;
             return true;
@@ -2356,13 +2297,15 @@ async function openRecentFile(recentIndex = null) {
             const normalizedValue = normalizeEscapedLatexDelimiters(
                 normalizeMathBlocks(body)
             );
+            const frontmatter = metadata ? rawValue.slice(0, rawValue.length - body.length) : '';
+            const firstBodyLine = frontmatter.split('\n').length - 1;
             let handledIncrementally = false;
             try {
-                // Frontmatter renders as a separate preview header, so skip the
-                // token<->DOM incremental path that assumes one child per token.
-                handledIncrementally = metadata
-                    ? false
-                    : await tryIncrementalPreviewRender(normalizedValue);
+                // Frontmatter renders as a header above the blocks; patching
+                // them is only right while it is unchanged.
+                handledIncrementally =
+                    frontmatter === prevPreviewFrontmatter &&
+                    (await tryIncrementalPreviewRender(normalizedValue));
             } catch {
                 handledIncrementally = false;
             }
@@ -2371,39 +2314,30 @@ async function openRecentFile(recentIndex = null) {
                 return;
             }
             if (!handledIncrementally) {
-                await renderMarkdownInto(preview, rawValue);
+                const rendered = await renderMarkdownInto(preview, rawValue);
                 if (bailIfSuperseded()) {
+                    // The DOM no longer matches the cached tokens.
+                    prevPreviewTokens = null;
+                    prevPreviewNormalized = null;
                     end({ superseded: true, mode: 'full' });
                     return;
                 }
-                try {
-                    prevPreviewTokens = marked.lexer(normalizedValue);
-                    prevPreviewNormalized = normalizedValue;
-                } catch {
-                    prevPreviewTokens = null;
-                    prevPreviewNormalized = null;
-                }
+                // With placeholders, the source's own tokens are lexed on the
+                // next edit instead of delaying this render.
+                prevPreviewTokens = rendered.plain ? rendered.tokens : null;
+                prevPreviewNormalized = normalizedValue;
+                prevPreviewFrontmatter = frontmatter;
+                previewBlockElements = rendered.elements;
+                previewBlockLines = blockLines(rendered.tokens, firstBodyLine, rendered.math);
+            } else {
+                previewBlockLines = blockLines(prevPreviewTokens, firstBodyLine);
             }
 
             applySmartOutlineStyles();
-            // Reuse the tokens just lexed for the render when normalization
-            // didn't touch the source, so the scroll map doesn't re-lex the
-            // whole document a second time on every keystroke pause.
-            rebuildPreviewLineMap(
-                normalizedValue === rawValue ? prevPreviewTokens : null
-            );
-            if (
-                findBarVisible &&
-                findNeedle() &&
-                shouldUseHeavyFindHighlights(rawValue.length)
-            ) {
-                const matches = collectFindMatches();
-                const index = findMatchIndex >= 0 ? findMatchIndex : activeFindMatchIndex(matches);
-                applyPreviewFindHighlights(matches, index);
-            } else {
-                clearPreviewFindHighlights();
-                syncPreviewScrollToEditor();
-            }
+            rebuildPreviewLineMap();
+            if (findBarVisible && findNeedle()) updateFindMatchStatus();
+            else clearPreviewFind();
+            syncPreviewScrollToEditor();
             updateOutlineActiveItem();
             end({
                 mode: handledIncrementally ? 'incremental' : 'full',
@@ -2411,251 +2345,48 @@ async function openRecentFile(recentIndex = null) {
             });
         }
 
-        let editorVisualLineMap = [];
-        let editorVisualLineMapText = null;
-        let editorVisualLineMapWidth = 0;
-        let editorVisualLineMapDirty = true;
-
-        function markEditorVisualLineMapDirty() {
-            editorVisualLineMapDirty = true;
-        }
-
-        // Textarea scrollTop moves through wrapped visual rows, not Markdown
-        // source lines. Build a hidden pre-wrap mirror with markers at every
-        // hard-line start so scroll sync can recover the fractional source line
-        // at the top of the editor viewport.
-        function rebuildEditorVisualLineMapIfNeeded() {
-            const value = editor.value;
-            const width = editor.clientWidth;
-            if (
-                !editorVisualLineMapDirty &&
-                editorVisualLineMapText === value &&
-                editorVisualLineMapWidth === width
-            ) {
-                return editorVisualLineMap;
-            }
-
-            const style = getComputedStyle(editor);
-            const parsedLineHeight = parseFloat(style.lineHeight);
-            const lineHeight =
-                Number.isFinite(parsedLineHeight) && parsedLineHeight > 0
-                    ? parsedLineHeight
-                    : DEFAULT_LINE_HEIGHT_PX;
-
-            // Large docs: building a DOM mirror and reading offsetTop per line
-            // freezes the UI on pane toggles / scroll sync, so estimate. The
-            // estimate must include soft wrap: prose paragraphs are single long
-            // lines, and counting newlines alone drifts hundreds of rows.
-            if (isLargeDocument(value.length)) {
-                const rowStarts = hardLineRowStarts(value, editorWrapColumns());
-                editorVisualLineMap = rowStarts.map((row, line) => ({ line, top: row * lineHeight }));
-                editorVisualLineMapText = value;
-                editorVisualLineMapWidth = width;
-                editorVisualLineMapDirty = false;
-                return editorVisualLineMap;
-            }
-
-            const paddingTop = parseFloat(style.paddingTop) || 0;
-            const fragment = document.createDocumentFragment();
-            let cursor = 0;
-            let line = 0;
-
-            function appendMarker(sourceLine) {
-                const marker = document.createElement('span');
-                marker.className = 'editor-line-start-marker';
-                marker.dataset.line = String(sourceLine);
-                marker.textContent = '\u200b';
-                fragment.appendChild(marker);
-            }
-
-            appendMarker(0);
-            for (let index = 0; index < value.length; index += 1) {
-                if (value[index] !== '\n') continue;
-                fragment.appendChild(document.createTextNode(value.slice(cursor, index + 1)));
-                line += 1;
-                appendMarker(line);
-                cursor = index + 1;
-            }
-            if (cursor < value.length) {
-                fragment.appendChild(document.createTextNode(value.slice(cursor)));
-            }
-
-            editorScrollMeasure.replaceChildren(fragment);
-            editorVisualLineMap = [...editorScrollMeasure.querySelectorAll('.editor-line-start-marker')]
-                .map((marker) => ({
-                    line: Number(marker.dataset.line) || 0,
-                    top: Math.max(0, marker.offsetTop - paddingTop),
-                }))
-                .filter((entry, index, map) => index === 0 || entry.top >= map[index - 1].top);
-            if (!editorVisualLineMap.length) {
-                editorVisualLineMap = [{ line: 0, top: 0 }];
-            }
-
-            editorVisualLineMapText = value;
-            editorVisualLineMapWidth = width;
-            editorVisualLineMapDirty = false;
-            return editorVisualLineMap;
-        }
-
-        // Pixel offset of a source character index in the editor viewport, accounting
-        // for soft-wrapped visual rows (hard newline count alone is not enough).
-        // Characters per visual row in the editor (Fira Code is monospace).
-        function editorWrapColumns() {
-            const style = getComputedStyle(editor);
-            const contentWidth = editor.clientWidth
-                - (parseFloat(style.paddingLeft) || 0)
-                - (parseFloat(style.paddingRight) || 0);
-            const probe = document.createElement('span');
-            probe.textContent = 'x'.repeat(100);
-            editorScrollMeasure.replaceChildren(probe);
-            const charWidth = probe.getBoundingClientRect().width / 100;
-            editorScrollMeasure.replaceChildren();
-            markEditorVisualLineMapDirty();
-            if (!(charWidth > 0) || !(contentWidth > 0)) return 80;
-            return Math.max(1, Math.floor(contentWidth / charWidth));
-        }
-
-        function measureEditorOffsetTop(offset) {
-            const end = perf.startSpan('editor.measure_offset', {
-                offset,
-                chars: editor.value.length
-            });
-            const value = editor.value;
-            const clamped = Math.max(0, Math.min(offset, value.length));
-
-            // Always measure exactly: this runs only for explicit jumps (outline,
-            // find, links), where one layout of a hidden mirror is cheap, and an
-            // estimate lands visibly off in long wrapped prose.
-            const paddingTop = parseFloat(getComputedStyle(editor).paddingTop) || 0;
-            const fragment = document.createDocumentFragment();
-
-            if (clamped > 0) {
-                fragment.appendChild(document.createTextNode(value.slice(0, clamped)));
-            }
-            const marker = document.createElement('span');
-            marker.className = 'editor-offset-marker';
-            marker.textContent = '\u200b';
-            fragment.appendChild(marker);
-            if (clamped < value.length) {
-                fragment.appendChild(document.createTextNode(value.slice(clamped)));
-            }
-
-            editorScrollMeasure.replaceChildren(fragment);
-            markEditorVisualLineMapDirty();
-            const top = Math.max(0, marker.offsetTop - paddingTop);
-            end();
-            return top;
-        }
-
         // Fractional source line currently sitting at the top of the editor
         // viewport. Fractional (not floored) so the preview tracks smoothly
         // through soft-wrapped prose as well as hard newline-delimited text.
         function getEditorAnchorLine() {
-            const map = rebuildEditorVisualLineMapIfNeeded();
-            if (!map.length) return 0;
-
-            const targetTop = Math.max(0, editor.scrollTop);
-            if (targetTop <= map[0].top) return map[0].line;
-            const last = map[map.length - 1];
-            if (targetTop >= last.top) return last.line;
-
-            let low = 0;
-            let high = map.length - 1;
-            while (low <= high) {
-                const mid = Math.floor((low + high) / 2);
-                if (map[mid].top <= targetTop) {
-                    low = mid + 1;
-                } else {
-                    high = mid - 1;
-                }
-            }
-
-            const before = map[Math.max(0, high)];
-            const after = map[Math.min(map.length - 1, high + 1)];
-            const span = after.top - before.top;
-            if (span <= 0) return before.line;
-
-            return before.line + ((targetTop - before.top) / span) * (after.line - before.line);
+            return editor.topLine;
         }
 
-        // Maps source lines to rendered preview offsets. marked's lexer reports
-        // the same top-level blocks (in the same order) as the rendered DOM
-        // children, so we pair them by index and accumulate `raw` text to learn
-        // each block's start line. For every block we record TWO points: its
-        // top at the first content line and its bottom (top + offsetHeight) at
-        // the line just past its last content line. This keeps the blank lines
-        // separating blocks from soaking up vertical travel they don't occupy —
-        // their tiny pixel gap (the block margin) maps to the blank source lines
-        // instead of stretching across the block, which previously made the
-        // preview lag behind the editor through long prose paragraphs.
+        // Maps source lines to rendered preview offsets. Every block records TWO
+        // points: its top at its first line and its bottom at the line just past
+        // its last one, so the gap between blocks maps to the blank lines that
+        // separate them instead of stretching across the text.
         let previewLineMap = [];
-        // `sourceTokens`, when supplied, are the top-level lexer tokens the
-        // caller already computed for the current source — reused verbatim so a
-        // render doesn't lex the whole document a second time just to build the
-        // scroll map. Only pass them when they were lexed from the *raw* editor
-        // value (i.e. preview normalization was a no-op); otherwise their `raw`
-        // newline counts wouldn't line up with the editor's source lines.
-        function rebuildPreviewLineMap(sourceTokens = null) {
+        function rebuildPreviewLineMap() {
             const map = [];
-            const children = preview.children;
-            const previewPaddingTop = parseFloat(getComputedStyle(preview).paddingTop) || 0;
-            const { metadata, body, frontmatterLineCount } = splitYamlFrontmatter(editor.value);
-            let line = 0;
-            let childIndex = 0;
-            let tokens;
-
-            try {
-                const markdownBody = metadata
-                    ? normalizeEscapedLatexDelimiters(normalizeMathBlocks(body))
-                    : editor.value;
-                tokens = sourceTokens || marked.lexer(markdownBody);
-            } catch {
-                previewLineMap = [];
-                return;
+            const origin =
+                preview.getBoundingClientRect().top -
+                preview.scrollTop +
+                (parseFloat(getComputedStyle(preview).paddingTop) || 0);
+            const header = preview.querySelector(':scope > .document-frontmatter');
+            if (header) {
+                const rect = header.getBoundingClientRect();
+                map.push({ line: 0, top: rect.top - origin });
+                map.push({ line: previewBlockLines[0]?.start ?? 1, top: rect.bottom - origin });
             }
-
-            if (metadata && children[childIndex]?.classList.contains('document-frontmatter')) {
-                const el = children[childIndex];
-                const top = el.offsetTop - previewPaddingTop;
-                map.push({ line: 0, top });
-                map.push({ line: frontmatterLineCount, top: top + el.offsetHeight });
-                line = frontmatterLineCount;
-                childIndex += 1;
-            }
-            {
-                for (const token of tokens) {
-                    const startLine = line;
-                    const raw = token.raw || '';
-                    let newlines = 0;
-                    for (let i = 0; i < raw.length; i += 1) {
-                        if (raw[i] === '\n') newlines += 1;
-                    }
-                    line += newlines;
-                    if (token.type === 'space') continue;
-                    const el = children[childIndex];
-                    childIndex += 1;
-                    if (!el) break;
-                    // Newlines inside the block once trailing blank lines are
-                    // stripped: the count of source lines the block's content
-                    // actually spans.
-                    const trimmed = raw.replace(/\s+$/, '');
-                    let contentNewlines = 0;
-                    for (let i = 0; i < trimmed.length; i += 1) {
-                        if (trimmed[i] === '\n') contentNewlines += 1;
-                    }
-                    const top = el.offsetTop - previewPaddingTop;
-                    map.push({ line: startLine, top });
-                    map.push({ line: startLine + contentNewlines + 1, top: top + el.offsetHeight });
+            previewBlockElements.forEach((el, index) => {
+                if (!el?.isConnected) return;
+                const { start, end } = previewBlockLines[index];
+                const rect = el.getBoundingClientRect();
+                map.push({ line: start, top: rect.top - origin });
+                // Raw HTML can wrap the blocks after it, so only its top is certain.
+                if (prevPreviewTokens?.[index]?.type !== 'html') {
+                    map.push({ line: end, top: rect.bottom - origin });
                 }
-            }
-            // Keep the map strictly increasing in both line and top so the
-            // bracketing interpolation in previewTopForLine stays well-defined
-            // when blocks abut with no blank line between them.
-            previewLineMap = map.filter(
-                (entry, index) =>
-                    index === 0 ||
-                    (entry.line > map[index - 1].line && entry.top >= map[index - 1].top)
-            );
+            });
+            // Keep the map increasing in both line and top so interpolation
+            // stays well-defined where blocks abut.
+            let last = null;
+            previewLineMap = map.filter((entry) => {
+                if (last && (entry.line <= last.line || entry.top < last.top)) return false;
+                last = entry;
+                return true;
+            });
         }
 
         // Convert a source line into a preview scrollTop by interpolating
@@ -2672,7 +2403,7 @@ async function openRecentFile(recentIndex = null) {
         function syncPreviewScrollToEditor(sourceOffset = null) {
             const anchorLine =
                 sourceOffset != null && Number.isFinite(sourceOffset)
-                    ? Math.max(0, editor.value.slice(0, sourceOffset).split('\n').length - 1)
+                    ? editor.lineAt(sourceOffset)
                     : getEditorAnchorLine();
 
             const maxScroll = Math.max(0, preview.scrollHeight - preview.clientHeight);
@@ -2682,9 +2413,7 @@ async function openRecentFile(recentIndex = null) {
             try {
                 if (targetTop == null) {
                     // No block map (e.g. empty document): fall back to proportional.
-                    const editorRange = editor.scrollHeight - editor.clientHeight;
-                    const ratio = editorRange > 0 ? editor.scrollTop / editorRange : 0;
-                    preview.scrollTop = ratio * maxScroll;
+                    preview.scrollTop = editor.scrollRatio * maxScroll;
                     return;
                 }
 
@@ -4487,11 +4216,7 @@ async function pullAgentWorkspaceFile() {
 
     try {
         const file = await invoke('open_file_path', { path: agentWorkspaceFilePath });
-        pushEditorHistory();
-        editor.value = file.content;
-        editor.setSelectionRange(0, 0);
-        editor.scrollTop = 0;
-        resetEditorHistory();
+        editor.load(file.content);
         schedulePreviewUpdate();
         editor.focus();
         setUpdateStatus('Pulled Agent workspace file into the editor.');
@@ -4696,11 +4421,7 @@ async function pullClaudeWorkspaceFile() {
 
     try {
         const file = await invoke('open_file_path', { path: claudeWorkspaceFilePath });
-        pushEditorHistory();
-        editor.value = file.content;
-        editor.setSelectionRange(0, 0);
-        editor.scrollTop = 0;
-        resetEditorHistory();
+        editor.load(file.content);
         schedulePreviewUpdate();
         editor.focus();
         setUpdateStatus('Pulled Claude workspace file into the editor.');
@@ -5805,12 +5526,6 @@ async function replaceSelectionFromClipboard() {
         function toggleSource() {
             sourceCollapsed = !sourceCollapsed;
             editorContainer.classList.toggle('editor-collapsed', sourceCollapsed);
-            // Width change invalidates the soft-wrap map; rebuild lazily on next scroll.
-            markEditorVisualLineMapDirty();
-            // Drop a stale full-document find overlay before the pane paints again.
-            if (!shouldUseHeavyFindHighlights(editor.value.length) && editorHighlightLayer?.firstChild) {
-                editorHighlightLayer.textContent = '';
-            }
             scheduleTerminalResizeAfterLayout();
             syncPaneToggleButtons();
         }
@@ -6047,7 +5762,7 @@ for (const type of ['select', 'keyup', 'mouseup', 'focus']) {
     editor.addEventListener(type, scheduleAssistantContextChips);
 }
 document.addEventListener('selectionchange', () => {
-    if (document.activeElement === editor) scheduleAssistantContextChips();
+    if (editor.hasFocus) scheduleAssistantContextChips();
 });
 claudeApplyMenuBtn.addEventListener('click', (event) => {
     event.stopPropagation();
@@ -6176,8 +5891,7 @@ function convertLatexDelimiters() {
     editor.value = fixed;
     editorEditGeneration += 1;
     documentDirtyFlag = true;
-    editor.selectionStart = selStart;
-    editor.selectionEnd = selEnd;
+    editor.setSelectionRange(selStart, selEnd);
     scheduleDirtyIndicatorRefresh();
     schedulePreviewUpdate();
     setUpdateStatus('LaTeX delimiters normalized.');
@@ -6386,7 +6100,6 @@ document.addEventListener('click', (event) => {
                 currentFilePath = null;
                 editor.value = event.target.result;
                 setFilenameLabel(`Editing: ${file.name}`);
-                resetEditorHistory();
                 notifyActiveFileChanged();
                 void updatePreview();
             };
@@ -6395,7 +6108,6 @@ document.addEventListener('click', (event) => {
 
         editor.addEventListener('input', () => {
             touchEditorInteraction();
-            markEditorVisualLineMapDirty();
             markEditorEdited();
             perf.record('editor.input', {
                 chars: editor.value.length,
@@ -6484,7 +6196,6 @@ document.addEventListener('click', (event) => {
 
         function notifyEditorContentChanged(selectionStart, selectionEnd = selectionStart) {
             editor.setSelectionRange(selectionStart, selectionEnd);
-            markEditorVisualLineMapDirty();
             markEditorEdited();
             scheduleEditorMetrics();
             scheduleInputPreviewRender();
@@ -6519,7 +6230,6 @@ document.addEventListener('click', (event) => {
                 Math.min(selectionEnd, nextValue.length)
             );
             editor.setSelectionRange(safeSelectionStart, safeSelectionEnd);
-            markEditorVisualLineMapDirty();
             markEditorEdited();
             scheduleEditorMetrics();
             scheduleInputPreviewRender();
@@ -6558,8 +6268,7 @@ document.addEventListener('click', (event) => {
                 end({ empty: true });
                 return;
             }
-            // Revealing scrolls + measures offsets; skip while typing on large docs.
-            if (reveal && shouldUseHeavyFindHighlights(editor.value.length)) {
+            if (reveal) {
                 revealMatchAtCursor({ focusEditor: false });
             } else {
                 updateFindMatchStatus();
@@ -6711,167 +6420,35 @@ document.addEventListener('click', (event) => {
             return atOrAfter === -1 ? matches.length - 1 : atOrAfter;
         }
 
-        function updateFindActiveVisual(hasMatches) {
-            // The textarea text only goes transparent when the highlight mirror
-            // is drawn behind it; large documents skip the mirror, so they'd
-            // otherwise show a blank editor.
-            editorInputWrap?.classList.toggle(
-                'find-active',
-                findBarVisible
-                    && Boolean(findNeedle())
-                    && hasMatches
-                    && shouldUseHeavyFindHighlights(editor.value.length)
+
+
+
+
+
+
+
+
+        // Colours the matches in the preview; with `reveal`, scrolls to the current one.
+        function applyPreviewFindHighlights(matches, currentIndex, { reveal = false } = {}) {
+            const regex = findBarVisible ? buildFindRegex() : null;
+            if (!regex) {
+                clearPreviewFind();
+                return;
+            }
+            const target = previewTargetForMatch(
+                matches,
+                currentIndex,
+                previewBlockLines,
+                (offset) => editor.lineAt(offset)
             );
+            const range = highlightPreviewFind(previewBlockElements, regex, target);
+            if (!reveal || !range) return;
+            const rect = range.getBoundingClientRect();
+            const middle = rect.top + rect.height / 2 - preview.getBoundingClientRect().top;
+            preview.scrollTop += middle - preview.clientHeight / 2;
         }
 
-        function clearPreviewFindHighlights() {
-            preview.querySelectorAll('mark.preview-find-match').forEach((mark) => {
-                mark.replaceWith(document.createTextNode(mark.textContent));
-            });
-            preview.normalize();
-        }
-
-        function previewFindSkipsTextNode(node) {
-            const parent = node.parentElement;
-            if (!parent) return true;
-            return Boolean(
-                parent.closest('script, style, svg, .katex, mark.preview-find-match')
-            );
-        }
-
-        function sourceLineAtOffset(offset) {
-            return Math.max(0, editor.value.slice(0, offset).split('\n').length - 1);
-        }
-
-        function topLevelPreviewChildFor(node) {
-            let el = node instanceof Element ? node : node?.parentElement;
-            while (el && el.parentElement && el.parentElement !== preview) {
-                el = el.parentElement;
-            }
-            return el?.parentElement === preview ? el : null;
-        }
-
-        function previewLineForElement(element) {
-            const topLevelChild = topLevelPreviewChildFor(element);
-            if (!topLevelChild) return null;
-
-            // previewLineMap now holds two breakpoints per block (top + bottom),
-            // so it no longer aligns 1:1 with preview.children. Resolve the block
-            // by its vertical offset: the last breakpoint at or above its top is
-            // that block's start line.
-            const map = previewLineMap;
-            if (!map.length) return null;
-            const top = topLevelChild.offsetTop;
-            let line = null;
-            for (const entry of map) {
-                if (entry.top <= top + 1) line = entry.line;
-                else break;
-            }
-            return line;
-        }
-
-        function scrollPreviewFindMarkIntoView(mark) {
-            if (!mark) return;
-            const previewRect = preview.getBoundingClientRect();
-            const markRect = mark.getBoundingClientRect();
-            const offset = markRect.top - previewRect.top + preview.scrollTop;
-            const centered = offset - preview.clientHeight / 2 + Math.max(markRect.height, 1) / 2;
-            preview.scrollTop = Math.max(
-                0,
-                Math.min(centered, preview.scrollHeight - preview.clientHeight)
-            );
-        }
-
-        function markClosestPreviewFindMatch(marks, targetLine) {
-            if (!marks.length) return null;
-            if (targetLine < 0) return marks[0];
-
-            let bestMark = marks[0];
-            let bestDistance = Infinity;
-            for (const mark of marks) {
-                const blockLine = previewLineForElement(mark);
-                if (blockLine == null) continue;
-                const distance = Math.abs(blockLine - targetLine);
-                if (distance < bestDistance) {
-                    bestDistance = distance;
-                    bestMark = mark;
-                }
-            }
-            return bestMark;
-        }
-
-        function applyPreviewFindHighlights(sourceMatches = collectFindMatches(), currentIndex = findMatchIndex) {
-            clearPreviewFindHighlights();
-            if (!findBarVisible || !preview) return;
-            // Walking/rewriting every preview text node is too expensive on large docs.
-            if (!shouldUseHeavyFindHighlights(editor.value.length)) return;
-
-            const needle = findNeedle();
-            if (!needle) return;
-
-            const regex = buildFindRegex(needle);
-            if (!regex) return;
-
-            const textNodes = [];
-            const walker = document.createTreeWalker(preview, NodeFilter.SHOW_TEXT);
-            let node;
-            while ((node = walker.nextNode())) {
-                if (previewFindSkipsTextNode(node)) continue;
-                if (node.nodeValue) textNodes.push(node);
-            }
-
-            for (const textNode of textNodes) {
-                const text = textNode.nodeValue;
-                const localRegex = new RegExp(regex.source, regex.flags);
-                const parts = [];
-                let lastIndex = 0;
-                let match;
-
-                while ((match = localRegex.exec(text)) !== null) {
-                    const start = match.index;
-                    const end = start + match[0].length;
-                    if (start > lastIndex) {
-                        parts.push({ kind: 'text', value: text.slice(lastIndex, start) });
-                    }
-                    parts.push({ kind: 'mark', value: match[0] });
-                    lastIndex = end;
-                    if (match[0].length === 0) {
-                        localRegex.lastIndex = Math.max(end, start + 1);
-                    }
-                }
-
-                if (!parts.length) continue;
-                if (lastIndex < text.length) {
-                    parts.push({ kind: 'text', value: text.slice(lastIndex) });
-                }
-
-                const frag = document.createDocumentFragment();
-                for (const part of parts) {
-                    if (part.kind === 'text') {
-                        frag.appendChild(document.createTextNode(part.value));
-                    } else {
-                        const mark = document.createElement('mark');
-                        mark.className = 'preview-find-match';
-                        mark.textContent = part.value;
-                        frag.appendChild(mark);
-                    }
-                }
-                textNode.parentNode.replaceChild(frag, textNode);
-            }
-
-            const marks = [...preview.querySelectorAll('mark.preview-find-match')];
-            if (!marks.length) return;
-
-            const targetLine =
-                currentIndex >= 0 && sourceMatches[currentIndex]
-                    ? sourceLineAtOffset(sourceMatches[currentIndex].start)
-                    : -1;
-            const currentMark = markClosestPreviewFindMatch(marks, targetLine);
-            currentMark?.classList.add('preview-find-current');
-            scrollPreviewFindMarkIntoView(currentMark);
-        }
-
-        function updateFindMatchStatus(precomputedMatches = null) {
+        function updateFindMatchStatus(precomputedMatches = null, { reveal = false } = {}) {
             const end = perf.startSpan('editor.find.update_status', {
                 chars: editor.value.length
             });
@@ -6881,8 +6458,7 @@ document.addEventListener('click', (event) => {
                 findMatchStatus.classList.remove('is-error');
                 findInputWrap.classList.remove('is-invalid');
                 renderFindHighlights([], -1);
-                clearPreviewFindHighlights();
-                updateFindActiveVisual(false);
+                clearPreviewFind();
                 end({ matches: 0 });
                 return;
             }
@@ -6892,8 +6468,7 @@ document.addEventListener('click', (event) => {
                 findMatchStatus.classList.add('is-error');
                 findInputWrap.classList.add('is-invalid');
                 renderFindHighlights([], -1);
-                clearPreviewFindHighlights();
-                updateFindActiveVisual(false);
+                clearPreviewFind();
                 end({ invalid: true });
                 return;
             }
@@ -6904,8 +6479,7 @@ document.addEventListener('click', (event) => {
                 findMatchStatus.textContent = 'No results';
                 findMatchStatus.classList.add('is-error');
                 renderFindHighlights([], -1);
-                clearPreviewFindHighlights();
-                updateFindActiveVisual(false);
+                clearPreviewFind();
                 end({ matches: 0 });
                 return;
             }
@@ -6915,68 +6489,18 @@ document.addEventListener('click', (event) => {
             findMatchStatus.textContent = `${index + 1} of ${matches.length}`;
             findMatchStatus.classList.remove('is-error');
             renderFindHighlights(matches, index);
-            applyPreviewFindHighlights(matches, index);
-            updateFindActiveVisual(true);
+            applyPreviewFindHighlights(matches, index, { reveal });
             end({ matches: matches.length, index });
         }
 
-        // VSCode-style "highlight every match" overlay. Rebuilds the mirror
-        // layer's HTML with <mark> spans over each match; the current match gets
-        // a stronger colour. Kept in sync with the textarea's scroll position.
+        // Colours every match in the source pane, the current one more strongly.
         function renderFindHighlights(matches, currentIndex) {
-            const end = perf.startSpan('editor.find.render_highlights', {
-                chars: editor.value.length,
-                matches: matches.length
-            });
-            if (!findBarVisible || !matches.length) {
-                editorHighlightLayer.textContent = '';
-                end({ skipped: true });
-                return;
-            }
-
-            const value = editor.value;
-            // Escaping + innerHTML of the whole document blocks typing on large files.
-            // Keep the match counter and selection navigation; skip the mirror overlay.
-            if (!shouldUseHeavyFindHighlights(value.length)) {
-                if (editorHighlightLayer.firstChild) {
-                    editorHighlightLayer.textContent = '';
-                }
-                end({ skipped: true, detail: 'large' });
-                return;
-            }
-
-            let html = '';
-            let cursor = 0;
-            for (let i = 0; i < matches.length; i += 1) {
-                const { start, end: matchEnd } = matches[i];
-                if (start < cursor) continue;
-                html += escapeHtml(value.slice(cursor, start));
-                const cls = i === currentIndex ? ' class="find-current"' : '';
-                html += `<mark${cls}>${escapeHtml(value.slice(start, matchEnd))}</mark>`;
-                cursor = matchEnd;
-            }
-            html += escapeHtml(value.slice(cursor));
-            editorHighlightLayer.innerHTML = html;
-            syncHighlightLayerScroll();
-            end();
+            editor.showFindMatches(findBarVisible ? matches : [], currentIndex);
         }
 
-        function syncHighlightLayerScroll() {
-            editorHighlightLayer.scrollTop = editor.scrollTop;
-            editorHighlightLayer.scrollLeft = editor.scrollLeft;
-            const scrollbarWidth = Math.max(0, editor.offsetWidth - editor.clientWidth);
-            const scrollbarHeight = Math.max(0, editor.offsetHeight - editor.clientHeight);
-            editorHighlightLayer.style.paddingRight = scrollbarWidth ? `${scrollbarWidth}px` : '';
-            editorHighlightLayer.style.paddingBottom = scrollbarHeight ? `${scrollbarHeight}px` : '';
-        }
 
         function refreshFindHighlights({ source = 'unknown' } = {}) {
-            if (!findBarVisible) {
-                if (editorHighlightLayer.firstChild) {
-                    editorHighlightLayer.textContent = '';
-                }
-                return;
-            }
+            if (!findBarVisible) return;
             let deferMs = null;
             if (source === 'editor-input') {
                 deferMs = isLargeDocument(editor.value.length) ? 900 : 350;
@@ -6989,25 +6513,13 @@ document.addEventListener('click', (event) => {
             return !isFindReplaceTarget(document.activeElement);
         }
 
-        function scrollEditorMatchIntoView(start, end = start, { syncPreview = true } = {}) {
-            const style = getComputedStyle(editor);
-            const parsedLineHeight = parseFloat(style.lineHeight);
-            const lineHeight =
-                Number.isFinite(parsedLineHeight) && parsedLineHeight > 0 ? parsedLineHeight : 26;
-
-            const matchTop = measureEditorOffsetTop(start);
-            const matchBottom = end > start ? measureEditorOffsetTop(end) : matchTop + lineHeight;
-            const matchHeight = Math.max(matchBottom - matchTop, lineHeight);
-            const targetTop = matchTop - editor.clientHeight / 2 + matchHeight / 2;
-            const maxScroll = Math.max(0, editor.scrollHeight - editor.clientHeight);
-            editor.scrollTop = Math.min(maxScroll, Math.max(0, targetTop));
-            syncHighlightLayerScroll();
-            if (syncPreview) {
-                // Sync the preview to the exact source offset, and don't let this
-                // scroll's own event re-sync it from the coarser line map.
-                syncPreviewScrollToEditor(start);
-                editorScrollTopSyncedByJump = editor.scrollTop;
-            }
+        function scrollEditorMatchIntoView(start) {
+            editor.centerOn(start);
+            // Sync the preview to the exact source offset, and don't let this
+            // scroll's own events re-sync it from the top line.
+            syncPreviewScrollToEditor(start);
+            editorJumpSettlesAt = performance.now() + 300;
+            editorScrollTopSyncedByJump = editor.scrollTop;
         }
 
         function revealMatchAtCursor({ focusEditor } = {}) {
@@ -7041,7 +6553,7 @@ document.addEventListener('click', (event) => {
 
             if (
                 !force &&
-                document.activeElement === editor &&
+                editor.hasFocus &&
                 isEditorInteractionRecent()
             ) {
                 perf.record('editor.find.select_skipped', {
@@ -7078,7 +6590,7 @@ document.addEventListener('click', (event) => {
                     (candidate) => candidate.start === match.start && candidate.end === match.end
                 );
             }
-            updateFindMatchStatus(precomputedMatches);
+            updateFindMatchStatus(precomputedMatches, { reveal: true });
             end();
             return true;
         }
@@ -7098,9 +6610,9 @@ document.addEventListener('click', (event) => {
                 return false;
             }
 
-            const currentIndex = activeFindMatchIndex(matches);
-            const nextIndex = currentIndex + 1;
-            const targetIndex = nextIndex < matches.length ? nextIndex : wrap ? 0 : currentIndex;
+            const nextIndex = nextMatchIndex(matches, editor.selectionStart, editor.selectionEnd);
+            const targetIndex =
+                nextIndex !== -1 ? nextIndex : wrap ? 0 : activeFindMatchIndex(matches);
             return selectFindMatch(matches[targetIndex], {
                 focusEditor,
                 matches,
@@ -7124,10 +6636,13 @@ document.addEventListener('click', (event) => {
                 return false;
             }
 
-            const currentIndex = activeFindMatchIndex(matches);
-            const previousIndex = currentIndex - 1;
+            const previousIndex = previousMatchIndex(matches, editor.selectionStart);
             const targetIndex =
-                previousIndex >= 0 ? previousIndex : wrap ? matches.length - 1 : currentIndex;
+                previousIndex !== -1
+                    ? previousIndex
+                    : wrap
+                        ? matches.length - 1
+                        : activeFindMatchIndex(matches);
             return selectFindMatch(matches[targetIndex], {
                 focusEditor,
                 matches,
@@ -7189,9 +6704,8 @@ document.addEventListener('click', (event) => {
             findMatchStatus.textContent = '';
             findMatchStatus.classList.remove('is-error');
             findInputWrap.classList.remove('is-invalid');
-            editorHighlightLayer.textContent = '';
-            clearPreviewFindHighlights();
-            updateFindActiveVisual(false);
+            editor.showFindMatches([], -1);
+            clearPreviewFind();
             editor.focus();
         }
 
@@ -7307,11 +6821,7 @@ document.addEventListener('click', (event) => {
                 updateFindMatchStatus();
                 return;
             }
-            // Large docs: update the match counter only — revealing scrolls/measures
-            // and rebuilds highlight mirrors, which stalls the find field.
-            scheduleFindRefresh({
-                reveal: shouldUseHeavyFindHighlights(editor.value.length)
-            });
+            scheduleFindRefresh({ reveal: true });
         });
         findInput.addEventListener('blur', flushScheduledFindRefresh);
         replaceInput.addEventListener('input', () => scheduleFindRefresh());
@@ -7440,20 +6950,20 @@ document.addEventListener('click', (event) => {
 
             const mod = event.metaKey || event.ctrlKey;
             const editorFocused =
-                document.activeElement === editor || isFindReplaceTarget(document.activeElement);
+                editor.hasFocus || isFindReplaceTarget(document.activeElement);
 
             if (mod && event.key.toLowerCase() === 'f') {
                 event.preventDefault();
                 openFindBar({
                     replace: event.altKey,
-                    seedFromSelection: document.activeElement === editor
+                    seedFromSelection: editor.hasFocus
                 });
                 return;
             }
 
             if (mod && event.key.toLowerCase() === 'h' && editorFocused) {
                 event.preventDefault();
-                openFindBar({ replace: true, seedFromSelection: document.activeElement === editor });
+                openFindBar({ replace: true, seedFromSelection: editor.hasFocus });
                 return;
             }
 
@@ -7481,7 +6991,7 @@ document.addEventListener('click', (event) => {
 
             if (!mod) return;
 
-            if (event.key.toLowerCase() === 'z' && document.activeElement === editor) {
+            if (event.key.toLowerCase() === 'z' && editor.hasFocus) {
                 event.preventDefault();
                 if (event.shiftKey) {
                     redoEditor();
@@ -7531,7 +7041,6 @@ document.addEventListener('click', (event) => {
         editor.addEventListener(
             'scroll',
             () => {
-                syncHighlightLayerScroll();
                 if (editorScrollSyncFrame != null) return;
                 editorScrollSyncFrame = requestAnimationFrame(() => {
                     editorScrollSyncFrame = null;
@@ -7539,6 +7048,9 @@ document.addEventListener('click', (event) => {
                     // executePreviewRender() syncs once it lands.
                     // A jump already synced the preview to its exact target; only
                     // re-sync once the user has scrolled away from it.
+                    if (performance.now() < editorJumpSettlesAt) {
+                        editorScrollTopSyncedByJump = editor.scrollTop;
+                    }
                     const jumpEcho = editor.scrollTop === editorScrollTopSyncedByJump;
                     if (!jumpEcho) editorScrollTopSyncedByJump = null;
                     if (

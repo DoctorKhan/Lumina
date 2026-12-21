@@ -13,9 +13,17 @@ export const SINGLE_ELEMENT_TOKEN_TYPES = new Set([
     'paragraph', 'heading', 'blockquote', 'list', 'code', 'table', 'hr'
 ]);
 
+/** Blank lines and HTML comments render to no element. */
+function rendersNothing(token) {
+    return (
+        token.type === 'space' ||
+        (token.type === 'html' && /^\s*<!--(?:(?!-->)[\s\S])*-->\s*$/.test(token.raw))
+    );
+}
+
 export function tokensAreDomMappable(tokens) {
     return tokens.every(
-        (token) => token.type === 'space' || SINGLE_ELEMENT_TOKEN_TYPES.has(token.type)
+        (token) => rendersNothing(token) || SINGLE_ELEMENT_TOKEN_TYPES.has(token.type)
     );
 }
 
@@ -23,7 +31,7 @@ export function tokensAreDomMappable(tokens) {
 export function countElementTokens(tokens, from, to) {
     let count = 0;
     for (let i = from; i < to; i += 1) {
-        if (tokens[i].type !== 'space') count += 1;
+        if (!rendersNothing(tokens[i])) count += 1;
     }
     return count;
 }

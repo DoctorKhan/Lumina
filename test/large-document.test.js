@@ -3,14 +3,11 @@ import { describe, test } from 'node:test';
 import {
     countNewlines,
     countWords,
-    editorHistoryDebounceMsForSize,
-    editorHistoryLimitForSize,
     editorMetricsDebounceMsForSize,
     findRefreshDebounceMsForSize,
     isLargeDocument,
     outlineRefreshDebounceMsForSize,
     previewInputDebounceMsForSize,
-    shouldUseHeavyFindHighlights,
     EDITOR_METRICS_DEBOUNCE_MS,
     EDITOR_METRICS_DEBOUNCE_MS_LARGE,
     FIND_REFRESH_DEBOUNCE_MS,
@@ -29,16 +26,6 @@ describe('largeDocument', () => {
     test('preview debounce scales up for large documents', () => {
         assert.equal(previewInputDebounceMsForSize(1000), 500);
         assert.ok(previewInputDebounceMsForSize(LARGE_DOCUMENT_CHAR_THRESHOLD * 2) > 500);
-    });
-
-    test('undo history limit shrinks for large documents', () => {
-        assert.equal(editorHistoryLimitForSize(1000), 200);
-        assert.equal(editorHistoryLimitForSize(LARGE_DOCUMENT_CHAR_THRESHOLD), 30);
-    });
-
-    test('typing debounce scales up for large documents', () => {
-        assert.equal(editorHistoryDebounceMsForSize(1000), 250);
-        assert.ok(editorHistoryDebounceMsForSize(LARGE_DOCUMENT_CHAR_THRESHOLD * 2) >= 900);
     });
 
     test('editor metrics are always debounced', () => {
@@ -72,10 +59,4 @@ describe('largeDocument', () => {
             FIND_REFRESH_DEBOUNCE_MS_LARGE
         );
     });
-
-    test('heavy find highlights are skipped on large documents', () => {
-        assert.equal(shouldUseHeavyFindHighlights(1000), true);
-        assert.equal(shouldUseHeavyFindHighlights(LARGE_DOCUMENT_CHAR_THRESHOLD), false);
-    });
-
 });

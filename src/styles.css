@@ -839,109 +839,68 @@ body {
     background: linear-gradient(180deg, #172036 0%, #141c30 100%);
 }
 
-#editor {
-    font-family: var(--font-mono);
-    resize: none;
-    outline: none;
+.source-editor {
     flex: 1 1 auto;
     min-width: 0;
     min-height: 0;
-    width: 100%;
-    position: relative;
-    z-index: 1;
-    background: transparent;
+}
+
+.source-editor .cm-editor {
+    height: 100%;
     color: #d9e2ef;
+    font-size: 0.97rem;
+}
+
+.source-editor .cm-editor.cm-focused {
+    outline: none;
+}
+
+.source-editor .cm-scroller {
+    overflow: auto;
+    font-family: var(--font-mono);
     line-height: 1.625;
     scrollbar-width: thin;
     scrollbar-color: #475569 transparent;
-    font-size: 0.97rem;
-    box-sizing: border-box;
 }
 
-/* While find is active the textarea text goes transparent so the mirror layer
-   underneath (which renders the same glyphs + match marks) stays visible. */
-.editor-input-wrap.find-active #editor {
-    color: transparent;
-    -webkit-text-fill-color: transparent;
+.source-editor .cm-content {
+    padding: 1.5rem 0;
     caret-color: #d9e2ef;
 }
 
-/* Safety net: never hide the textarea text if the mirror layer is empty. */
-.editor-input-wrap.find-active:has(.editor-highlight-layer:empty) #editor,
-.editor-input-wrap.find-active:has(.editor-highlight-layer:empty) #editor::selection {
-    color: inherit;
-    -webkit-text-fill-color: currentColor;
+.source-editor .cm-line {
+    padding: 0 1.5rem;
 }
 
-.editor-input-wrap.find-active #editor::selection {
-    background: rgba(249, 115, 22, 0.55);
-    color: transparent;
-    -webkit-text-fill-color: transparent;
+.source-editor .cm-cursor {
+    border-left-color: #d9e2ef;
 }
 
-/* Mirror of the editor text, behind the textarea. Holds the full source text
-   plus <mark> spans for find matches. Typography MUST match #editor exactly. */
-.editor-highlight-layer {
-    position: absolute;
-    inset: 0;
-    z-index: 0;
-    margin: 0;
-    overflow: hidden;
-    pointer-events: none;
-    font-family: var(--font-mono);
-    font-size: 0.97rem;
-    line-height: 1.625;
-    color: #d9e2ef;
-    white-space: pre-wrap;
-    overflow-wrap: break-word;
-    word-break: break-word;
-    box-sizing: border-box;
+.source-editor .cm-placeholder {
+    color: #64748b;
 }
 
-.editor-highlight-layer:empty {
-    display: none;
+.source-editor .cm-selectionBackground,
+.source-editor .cm-editor.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground {
+    background: rgba(96, 165, 250, 0.35);
 }
 
-.editor-scroll-measure {
-    position: absolute;
-    inset: 0;
-    z-index: -1;
-    margin: 0;
-    overflow: hidden;
-    pointer-events: none;
-    visibility: hidden;
-    font-family: var(--font-mono);
-    font-size: 0.97rem;
-    line-height: 1.625;
-    white-space: pre-wrap;
-    overflow-wrap: break-word;
-    word-break: break-word;
-    box-sizing: border-box;
-}
-
-.editor-highlight-layer mark {
+.source-editor .cm-find-match {
     background: rgba(250, 204, 21, 0.45);
-    color: inherit;
     border-radius: 2px;
-    box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.5);
 }
 
-.editor-highlight-layer mark.find-current {
-    background: rgba(249, 115, 22, 0.65);
-    box-shadow: 0 0 0 1px rgba(251, 146, 60, 0.95);
+.source-editor .cm-find-current {
+    background: rgba(249, 115, 22, 0.75);
 }
 
-#preview mark.preview-find-match {
-    background: rgba(250, 204, 21, 0.45);
-    color: inherit;
-    border-radius: 2px;
-    box-shadow: inset 0 -2px 0 rgba(250, 204, 21, 0.75);
-    padding: 0 0.05em;
+/* Painted by src/previewFind.ts without touching the preview's DOM. */
+::highlight(preview-find-match) {
+    background-color: rgba(250, 204, 21, 0.45);
 }
 
-#preview mark.preview-find-current {
-    background: rgba(249, 115, 22, 0.55);
-    box-shadow: inset 0 -2px 0 rgba(251, 146, 60, 0.95);
+::highlight(preview-find-current) {
+    background-color: rgba(249, 115, 22, 0.6);
 }
 
 .pane-resizer {
@@ -960,6 +919,10 @@ body {
 
 .preview-body {
     min-height: 0;
+}
+
+.document-outline.hidden {
+    display: none;
 }
 
 .document-outline {
