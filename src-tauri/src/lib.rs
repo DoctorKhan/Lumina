@@ -43,32 +43,38 @@ const MENU_OPEN_FILE: &str = "lumina_open_file";
 const MENU_OPEN_LAST_FILE: &str = "lumina_open_last_file";
 const MENU_OPEN_RECENT_FILE_PREFIX: &str = "lumina_open_recent_file:";
 const MENU_NO_RECENT_FILES: &str = "lumina_no_recent_files";
+const MENU_CLEAR_RECENT: &str = "lumina_clear_recent";
 const MENU_SAVE: &str = "lumina_save";
 const MENU_SAVE_AS: &str = "lumina_save_as";
 const MENU_REVERT: &str = "lumina_revert";
 const MENU_COPY_PATH: &str = "lumina_copy_path";
 const MENU_CONVERT_LATEX: &str = "lumina_convert_latex";
 const MENU_EXPORT_PDF: &str = "lumina_export_pdf";
-const MENU_EXPORT_PDF_AS: &str = "lumina_export_pdf_as";
 const MENU_UNDO: &str = "lumina_undo";
 const MENU_REDO: &str = "lumina_redo";
 const MENU_FIND: &str = "lumina_find";
 const MENU_FIND_REPLACE: &str = "lumina_find_replace";
+const MENU_FIND_NEXT: &str = "lumina_find_next";
+const MENU_FIND_PREVIOUS: &str = "lumina_find_previous";
 const MENU_COPY_HTML: &str = "lumina_copy_html";
 const MENU_CHECK_UPDATES: &str = "lumina_check_updates";
-const MENU_INSTALL_UPDATE: &str = "lumina_install_update";
 const MENU_INSTALL_CHECKOUT: &str = "lumina_install_checkout";
 const MENU_TOGGLE_SOURCE: &str = "lumina_toggle_source";
 const MENU_TOGGLE_TERMINAL: &str = "lumina_toggle_terminal";
-const MENU_TOGGLE_CLAUDE: &str = "lumina_toggle_claude";
-const MENU_TOGGLE_AGENT: &str = "lumina_toggle_agent";
+const MENU_TOGGLE_OUTLINE: &str = "lumina_toggle_outline";
+const MENU_TOGGLE_FILES: &str = "lumina_toggle_files";
+const MENU_TOGGLE_GIT: &str = "lumina_toggle_git";
+const MENU_TOGGLE_ASSISTANT: &str = "lumina_toggle_assistant";
 // One "Assistant" menu covers Claude, Cursor Agent, and Hermes; the webview
 // routes each action to whichever provider is active.
+const MENU_AI_PROVIDER_PREFIX: &str = "lumina_ai_provider:";
 const MENU_AI_CONTEXT: &str = "lumina_ai_context";
 const MENU_AI_PROMPTS: &str = "lumina_ai_prompts";
 const MENU_AI_PULL_FILE: &str = "lumina_ai_pull_file";
 const MENU_AI_APPLY_CLIPBOARD: &str = "lumina_ai_apply_clipboard";
 const MENU_OPEN_EXAMPLE_GUIDE: &str = "lumina_open_example_guide";
+const MENU_KEYBOARD_SHORTCUTS: &str = "lumina_keyboard_shortcuts";
+const MENU_HELP: &str = "lumina_help_menu";
 const MENU_OPEN_GITHUB: &str = "lumina_open_github";
 const PDF_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -259,14 +265,35 @@ fn read_opened_file(path: &Path) -> Option<OpenedFile> {
     })
 }
 
+/// What the menu bar shows for the active window: recent files, which panes are
+/// visible, and which assistant is selected.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AppMenuParams {
     paths: Vec<String>,
+    outline_shown: bool,
     source_shown: bool,
+    files_shown: bool,
+    git_shown: bool,
     terminal_shown: bool,
-    claude_shown: bool,
-    agent_shown: bool,
+    assistant_shown: bool,
+    assistant_provider: String,
+}
+
+impl Default for AppMenuParams {
+    /// Used until the first window reports its state.
+    fn default() -> Self {
+        Self {
+            paths: Vec::new(),
+            outline_shown: false,
+            source_shown: true,
+            files_shown: false,
+            git_shown: false,
+            terminal_shown: false,
+            assistant_shown: false,
+            assistant_provider: String::new(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -330,7 +357,7 @@ struct ClaudeWorkspaceInfo {
 
 fn menu_item<R: Runtime, M: Manager<R>>(
     manager: &M,
-    id: &'static str,
+    id: &str,
     text: &str,
     accelerator: Option<&str>,
 ) -> tauri::Result<tauri::menu::MenuItem<R>> {
@@ -343,7 +370,7 @@ fn menu_item<R: Runtime, M: Manager<R>>(
 
 fn check_menu_item<R: Runtime, M: Manager<R>>(
     manager: &M,
-    id: &'static str,
+    id: &str,
     text: &str,
     checked: bool,
     accelerator: Option<&str>,
@@ -368,183 +395,220 @@ fn build_recent_files_menu<R: Runtime, M: Manager<R>>(
     manager: &M,
     recent_file_paths: &[String],
 ) -> tauri::Result<tauri::menu::Submenu<R>> {
-    let mut recent_files_menu = SubmenuBuilder::new(manager, "Open Recent");
+    let reopen_last = menu_item(manager, MENU_OPEN_LAST_FILE, "Reopen Last File", None)?;
+    let mut menu = SubmenuBuilder::new(manager, "Open Recent")
+        .item(&reopen_last)
+        .separator();
 
     if recent_file_paths.is_empty() {
         let no_recent_files = MenuItemBuilder::with_id(MENU_NO_RECENT_FILES, "No Recent Files")
             .enabled(false)
             .build(manager)?;
-        recent_files_menu = recent_files_menu.item(&no_recent_files);
-    } else {
-        for (index, path) in recent_file_paths.iter().enumerate() {
-            let recent_file = MenuItemBuilder::with_id(
-                format!("{MENU_OPEN_RECENT_FILE_PREFIX}{index}"),
-                recent_file_label(path),
-            )
-            .build(manager)?;
-            recent_files_menu = recent_files_menu.item(&recent_file);
-        }
+        menu = menu.item(&no_recent_files);
+    }
+    for (index, path) in recent_file_paths.iter().enumerate() {
+        let recent_file = MenuItemBuilder::with_id(
+            format!("{MENU_OPEN_RECENT_FILE_PREFIX}{index}"),
+            recent_file_label(path),
+        )
+        .build(manager)?;
+        menu = menu.item(&recent_file);
     }
 
-    recent_files_menu.build()
+    let clear = MenuItemBuilder::with_id(MENU_CLEAR_RECENT, "Clear Menu")
+        .enabled(!recent_file_paths.is_empty())
+        .build(manager)?;
+    menu.separator().item(&clear).build()
 }
 
+/// The menu bar follows the macOS standard layout. When adding a shortcut, also
+/// list it in `src/keyboardShortcuts.ts` (a test compares the two).
 fn build_app_menu<R: Runtime, M: Manager<R>>(
     manager: &M,
-    recent_file_paths: &[String],
-    source_shown: bool,
-    terminal_shown: bool,
-    claude_shown: bool,
-    agent_shown: bool,
+    state: &AppMenuParams,
 ) -> tauri::Result<Menu<R>> {
-    let new_file = menu_item(manager, MENU_NEW_FILE, "New Tab", Some("CmdOrCtrl+T"))?;
-    let new_window = menu_item(manager, MENU_NEW_WINDOW, "New Window", Some("CmdOrCtrl+N"))?;
-    let open_file = menu_item(manager, MENU_OPEN_FILE, "Open…", Some("CmdOrCtrl+O"))?;
-    let open_last_file = menu_item(manager, MENU_OPEN_LAST_FILE, "Reopen Last File", None)?;
-    let recent_files_menu = build_recent_files_menu(manager, recent_file_paths)?;
-    let save = menu_item(manager, MENU_SAVE, "Save", Some("CmdOrCtrl+S"))?;
-    let save_as = menu_item(manager, MENU_SAVE_AS, "Save As…", Some("CmdOrCtrl+Shift+S"))?;
-    let revert = menu_item(manager, MENU_REVERT, "Revert to Saved", None)?;
-    let copy_path = menu_item(manager, MENU_COPY_PATH, "Copy Path", Some("CmdOrCtrl+Alt+C"))?;
-    let convert_latex = menu_item(manager, MENU_CONVERT_LATEX, "Convert LaTeX Delimiters", None)?;
-    let export_pdf = menu_item(
-        manager,
-        MENU_EXPORT_PDF,
-        "Export to PDF…",
-        Some("CmdOrCtrl+P"),
-    )?;
-    let export_pdf_as = menu_item(
-        manager,
-        MENU_EXPORT_PDF_AS,
-        "Export PDF As…",
-        Some("CmdOrCtrl+Shift+P"),
-    )?;
-    let undo = menu_item(manager, MENU_UNDO, "Undo", Some("CmdOrCtrl+Z"))?;
-    let redo = menu_item(manager, MENU_REDO, "Redo", Some("CmdOrCtrl+Shift+Z"))?;
-    let find = menu_item(manager, MENU_FIND, "Find…", Some("CmdOrCtrl+F"))?;
-    let find_replace = menu_item(
-        manager,
-        MENU_FIND_REPLACE,
-        "Find and Replace…",
-        Some("CmdOrCtrl+Alt+F"),
-    )?;
-    let copy_html = menu_item(
-        manager,
-        MENU_COPY_HTML,
-        "Copy HTML",
-        Some("CmdOrCtrl+Shift+C"),
-    )?;
-    let check_updates = menu_item(manager, MENU_CHECK_UPDATES, "Check for Updates", None)?;
-    let install_update = menu_item(manager, MENU_INSTALL_UPDATE, "Install Update", None)?;
-    let install_checkout = menu_item(
-        manager,
-        MENU_INSTALL_CHECKOUT,
-        "Install from Local Build…",
-        None,
-    )?;
-    let toggle_source = check_menu_item(manager, MENU_TOGGLE_SOURCE, "Source", source_shown, None)?;
-    let toggle_terminal = check_menu_item(
-        manager,
-        MENU_TOGGLE_TERMINAL,
-        "Terminal",
-        terminal_shown,
-        Some("CmdOrCtrl+`"),
-    )?;
-    let toggle_claude = check_menu_item(manager, MENU_TOGGLE_CLAUDE, "Claude", claude_shown, None)?;
-    let toggle_agent = check_menu_item(manager, MENU_TOGGLE_AGENT, "Agent", agent_shown, None)?;
-    let ai_context = menu_item(manager, MENU_AI_CONTEXT, "Ask About Selection", None)?;
-    let ai_prompts = menu_item(manager, MENU_AI_PROMPTS, "Prompt Presets…", None)?;
-    let ai_pull_file = menu_item(manager, MENU_AI_PULL_FILE, "Open Edited File", None)?;
-    let ai_apply_clipboard = menu_item(
-        manager,
-        MENU_AI_APPLY_CLIPBOARD,
-        "Replace Selection with Clipboard",
-        None,
-    )?;
-    let open_github = menu_item(manager, MENU_OPEN_GITHUB, "Lumina on GitHub", None)?;
-    let open_example_guide = menu_item(manager, MENU_OPEN_EXAMPLE_GUIDE, "Lumina Help", None)?;
+    let item =
+        |id: &str, text: &str, accelerator: Option<&str>| menu_item(manager, id, text, accelerator);
+    let check = |id: &str, text: &str, checked: bool, accelerator: Option<&str>| {
+        check_menu_item(manager, id, text, checked, accelerator)
+    };
 
-    let app_menu = SubmenuBuilder::new(manager, "Lumina")
-        .about(Some(AboutMetadata {
-            name: Some("Lumina".to_string()),
-            version: Some(env!("CARGO_PKG_VERSION").to_string()),
-            comments: Some("Markdown + LaTeX editor".to_string()),
-            website: Some("https://github.com/DoctorKhan/Lumina".to_string()),
-            website_label: Some("GitHub".to_string()),
-            ..Default::default()
-        }))
-        .separator()
-        .item(&open_github)
-        .separator()
-        .item(&check_updates)
-        .item(&install_update)
-        .item(&install_checkout)
-        .separator()
-        .quit()
-        .build()?;
+    let app_menu = {
+        let mut menu = SubmenuBuilder::new(manager, "Lumina")
+            .about(Some(AboutMetadata {
+                name: Some("Lumina".to_string()),
+                version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                comments: Some("Markdown + LaTeX editor".to_string()),
+                website: Some("https://github.com/DoctorKhan/Lumina".to_string()),
+                website_label: Some("GitHub".to_string()),
+                ..Default::default()
+            }))
+            .separator()
+            .item(&item(MENU_CHECK_UPDATES, "Check for Updates…", None)?);
+        // Only useful with a source checkout to build from.
+        if cfg!(target_os = "macos") && find_lumina_source_dir().is_some() {
+            menu = menu.item(&item(
+                MENU_INSTALL_CHECKOUT,
+                "Install from Local Build…",
+                None,
+            )?);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            menu = menu
+                .separator()
+                .services()
+                .separator()
+                .hide()
+                .hide_others()
+                .show_all();
+        }
+        menu.separator().quit().build()?
+    };
 
     let file_menu = SubmenuBuilder::new(manager, "File")
-        .item(&new_file)
-        .item(&new_window)
-        .item(&open_file)
-        .item(&open_last_file)
-        .item(&recent_files_menu)
+        .item(&item(MENU_NEW_FILE, "New Tab", Some("CmdOrCtrl+T"))?)
+        .item(&item(MENU_NEW_WINDOW, "New Window", Some("CmdOrCtrl+N"))?)
+        .separator()
+        .item(&item(MENU_OPEN_FILE, "Open…", Some("CmdOrCtrl+O"))?)
+        .item(&build_recent_files_menu(manager, &state.paths)?)
         .separator()
         .close_window_with_text("Close Tab")
-        .item(&save)
-        .item(&save_as)
-        .item(&revert)
+        .item(&item(MENU_SAVE, "Save", Some("CmdOrCtrl+S"))?)
+        .item(&item(MENU_SAVE_AS, "Save As…", Some("CmdOrCtrl+Shift+S"))?)
+        .item(&item(MENU_REVERT, "Revert to Saved", None)?)
         .separator()
-        .item(&copy_path)
+        .item(&item(MENU_COPY_PATH, "Copy Path", Some("CmdOrCtrl+Alt+C"))?)
         .separator()
-        .item(&export_pdf)
-        .item(&export_pdf_as)
+        .item(&item(
+            MENU_EXPORT_PDF,
+            "Export as PDF…",
+            Some("CmdOrCtrl+P"),
+        )?)
+        .build()?;
+
+    let find_menu = SubmenuBuilder::new(manager, "Find")
+        .item(&item(MENU_FIND, "Find…", Some("CmdOrCtrl+F"))?)
+        .item(&item(
+            MENU_FIND_REPLACE,
+            "Find and Replace…",
+            Some("CmdOrCtrl+Alt+F"),
+        )?)
+        .item(&item(MENU_FIND_NEXT, "Find Next", Some("CmdOrCtrl+G"))?)
+        .item(&item(
+            MENU_FIND_PREVIOUS,
+            "Find Previous",
+            Some("CmdOrCtrl+Shift+G"),
+        )?)
         .build()?;
 
     let edit_menu = SubmenuBuilder::new(manager, "Edit")
-        .item(&undo)
-        .item(&redo)
-        .separator()
-        .item(&find)
-        .item(&find_replace)
+        .item(&item(MENU_UNDO, "Undo", Some("CmdOrCtrl+Z"))?)
+        .item(&item(MENU_REDO, "Redo", Some("CmdOrCtrl+Shift+Z"))?)
         .separator()
         .cut()
         .copy()
+        .item(&item(
+            MENU_COPY_HTML,
+            "Copy as HTML",
+            Some("CmdOrCtrl+Shift+C"),
+        )?)
         .paste()
-        .separator()
-        .item(&copy_html)
         .select_all()
         .separator()
-        .item(&convert_latex)
-        .build()?;
-
-    let view_menu = SubmenuBuilder::new(manager, "View")
-        .item(&toggle_source)
-        .item(&toggle_terminal)
-        .item(&toggle_claude)
-        .item(&toggle_agent)
-        .build()?;
-
-    // Actions apply to whichever assistant is active (Claude, Cursor Agent, or
-    // Hermes); the webview routes them, so one menu serves all three.
-    let assistant_menu = SubmenuBuilder::new(manager, "Assistant")
-        .item(&ai_context)
-        .item(&ai_prompts)
+        .item(&find_menu)
         .separator()
-        .item(&ai_pull_file)
-        .item(&ai_apply_clipboard)
+        .item(&item(MENU_CONVERT_LATEX, "Convert LaTeX Delimiters", None)?)
+        .build()?;
+
+    let view_menu = {
+        let menu = SubmenuBuilder::new(manager, "View")
+            .item(&check(
+                MENU_TOGGLE_OUTLINE,
+                "Outline",
+                state.outline_shown,
+                Some("CmdOrCtrl+Alt+1"),
+            )?)
+            .item(&check(
+                MENU_TOGGLE_SOURCE,
+                "Source",
+                state.source_shown,
+                Some("CmdOrCtrl+Alt+2"),
+            )?)
+            .item(&check(
+                MENU_TOGGLE_FILES,
+                "Files",
+                state.files_shown,
+                Some("CmdOrCtrl+Alt+3"),
+            )?)
+            .item(&check(
+                MENU_TOGGLE_GIT,
+                "Git",
+                state.git_shown,
+                Some("CmdOrCtrl+Alt+4"),
+            )?)
+            .item(&check(
+                MENU_TOGGLE_TERMINAL,
+                "Terminal",
+                state.terminal_shown,
+                Some("CmdOrCtrl+`"),
+            )?)
+            .item(&check(
+                MENU_TOGGLE_ASSISTANT,
+                "Assistant",
+                state.assistant_shown,
+                Some("CmdOrCtrl+Alt+5"),
+            )?);
+        #[cfg(target_os = "macos")]
+        let menu = menu.separator().fullscreen_with_text("Enter Full Screen");
+        menu.build()?
+    };
+
+    // Actions apply to whichever assistant is selected here; the webview routes
+    // them, so one menu serves all three.
+    let mut assistant_menu = SubmenuBuilder::new(manager, "Assistant");
+    for (provider, name) in [
+        ("claude", "Claude"),
+        ("agent", "Cursor Agent"),
+        ("hermes", "Hermes"),
+    ] {
+        assistant_menu = assistant_menu.item(&check(
+            &format!("{MENU_AI_PROVIDER_PREFIX}{provider}"),
+            name,
+            state.assistant_provider == provider,
+            None,
+        )?);
+    }
+    let assistant_menu = assistant_menu
+        .separator()
+        .item(&item(MENU_AI_CONTEXT, "Ask About Selection", None)?)
+        .item(&item(MENU_AI_PROMPTS, "Prompt Presets…", None)?)
+        .separator()
+        .item(&item(MENU_AI_PULL_FILE, "Load Assistant’s Version", None)?)
+        .item(&item(
+            MENU_AI_APPLY_CLIPBOARD,
+            "Replace Selection with Clipboard",
+            None,
+        )?)
         .build()?;
 
     // Registered as the app's Windows menu (see `install_app_menu`), so macOS
     // adds Show Tab Bar, Show Previous/Next Tab, Move Tab to New Window, Merge
     // All Windows, and the open-window list.
-    let window_menu = SubmenuBuilder::with_id(manager, MENU_WINDOW, "Window")
-        .minimize()
-        .maximize_with_text("Zoom")
-        .build()?;
+    let window_menu = {
+        let menu = SubmenuBuilder::with_id(manager, MENU_WINDOW, "Window")
+            .minimize()
+            .maximize_with_text("Zoom");
+        #[cfg(target_os = "macos")]
+        let menu = menu.separator().bring_all_to_front();
+        menu.build()?
+    };
 
-    let help_menu = SubmenuBuilder::new(manager, "Help")
-        .item(&open_example_guide)
+    let help_menu = SubmenuBuilder::with_id(manager, MENU_HELP, "Help")
+        .item(&item(MENU_OPEN_EXAMPLE_GUIDE, "Lumina Help", None)?)
+        .item(&item(MENU_KEYBOARD_SHORTCUTS, "Keyboard Shortcuts", None)?)
+        .separator()
+        .item(&item(MENU_OPEN_GITHUB, "Lumina on GitHub", None)?)
         .build()?;
 
     MenuBuilder::new(manager)
@@ -566,36 +630,41 @@ fn emit_lumina_menu_command(app: &AppHandle, id: &str) {
 
 fn is_lumina_menu_id(id: &str) -> bool {
     id.starts_with(MENU_OPEN_RECENT_FILE_PREFIX)
+        || id.starts_with(MENU_AI_PROVIDER_PREFIX)
         || matches!(
             id,
             MENU_NEW_FILE
                 | MENU_NEW_WINDOW
                 | MENU_OPEN_FILE
                 | MENU_OPEN_LAST_FILE
+                | MENU_CLEAR_RECENT
                 | MENU_SAVE
                 | MENU_SAVE_AS
                 | MENU_REVERT
                 | MENU_COPY_PATH
                 | MENU_CONVERT_LATEX
                 | MENU_EXPORT_PDF
-                | MENU_EXPORT_PDF_AS
                 | MENU_UNDO
                 | MENU_REDO
                 | MENU_FIND
                 | MENU_FIND_REPLACE
+                | MENU_FIND_NEXT
+                | MENU_FIND_PREVIOUS
                 | MENU_COPY_HTML
                 | MENU_CHECK_UPDATES
-                | MENU_INSTALL_UPDATE
                 | MENU_INSTALL_CHECKOUT
                 | MENU_TOGGLE_SOURCE
                 | MENU_TOGGLE_TERMINAL
-                | MENU_TOGGLE_CLAUDE
-                | MENU_TOGGLE_AGENT
+                | MENU_TOGGLE_OUTLINE
+                | MENU_TOGGLE_FILES
+                | MENU_TOGGLE_GIT
+                | MENU_TOGGLE_ASSISTANT
                 | MENU_AI_CONTEXT
                 | MENU_AI_PROMPTS
                 | MENU_AI_PULL_FILE
                 | MENU_AI_APPLY_CLIPBOARD
                 | MENU_OPEN_EXAMPLE_GUIDE
+                | MENU_KEYBOARD_SHORTCUTS
                 | MENU_OPEN_GITHUB
         )
 }
@@ -2555,15 +2624,7 @@ fn unwatch_source_checkout(
 
 #[tauri::command]
 fn sync_app_menu(app: AppHandle<Wry>, params: AppMenuParams) -> Result<(), String> {
-    let menu = build_app_menu(
-        &app,
-        &params.paths,
-        params.source_shown,
-        params.terminal_shown,
-        params.claude_shown,
-        params.agent_shown,
-    )
-    .map_err(|error| error.to_string())?;
+    let menu = build_app_menu(&app, &params).map_err(|error| error.to_string())?;
     install_app_menu(&app, menu).map_err(|error| error.to_string())
 }
 
@@ -2572,6 +2633,11 @@ fn install_app_menu(app: &AppHandle, menu: Menu<Wry>) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(window_menu) = menu.get(MENU_WINDOW).and_then(|item| item.as_submenu().cloned()) {
         window_menu.set_as_windows_menu_for_nsapp()?;
+    }
+    // Gives the Help menu its search field.
+    #[cfg(target_os = "macos")]
+    if let Some(help_menu) = menu.get(MENU_HELP).and_then(|item| item.as_submenu().cloned()) {
+        help_menu.set_as_help_menu_for_nsapp()?;
     }
     Ok(())
 }
@@ -3216,7 +3282,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            let menu = build_app_menu(app, &[], true, false, false, false)?;
+            let menu = build_app_menu(app, &AppMenuParams::default())?;
             install_app_menu(app.handle(), menu)?;
             document_windows::register_existing_windows(app.handle());
             document_windows::route_open_paths(app.handle(), collect_cli_document_paths());
@@ -3272,6 +3338,7 @@ pub fn run() {
             sync_app_menu,
             document_windows::drain_pending_open_paths,
             document_windows::open_document_window,
+            document_windows::open_guide_window,
             document_windows::focus_document_window,
             document_windows::set_window_document,
             poll_file_for_changes,

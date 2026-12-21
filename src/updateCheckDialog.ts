@@ -1,4 +1,4 @@
-// Result dialog for File → Check for Updates. The status bar also shows the
+// Result dialog for Lumina → Check for Updates…. The status bar also shows the
 // result, but an explicit check from the menu deserves a visible answer.
 // Pure so it can be unit-tested; main.js shows it with the dialog plugin.
 

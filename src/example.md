@@ -111,10 +111,10 @@ Useful Claude controls:
 
 | Menu | What It Does |
 | :--- | :--- |
-| File | Open, reopen last file, **Open Recent**, **Save**, and **Save As** |
-| Edit | Undo, redo, and copy rendered HTML for the preview |
-| View | **Source**, **Terminal**, and **Claude** (checkmarks when each pane is shown) |
-| Claude | Send context, prompt presets, import Claude’s file, replace selection from clipboard |
-| Help | **Lumina Help** (this guide) |
+| File | New tabs and windows, open files and **Open Recent**, save, and **Export as PDF** |
+| Edit | Undo, redo, **Copy as HTML**, and **Find** |
+| View | Show or hide **Outline**, **Source**, **Files**, **Git**, **Terminal**, and **Assistant** |
+| Assistant | Choose Claude, Cursor Agent, or Hermes, ask about the selection, and load the assistant’s version |
+| Help | **Lumina Help** (this guide) and **Keyboard Shortcuts** |
 
 Enjoy writing!

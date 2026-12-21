@@ -46,7 +46,7 @@ test("PDF export avoids the native print panel and times out hung renderers", ()
   const main = fs.readFileSync("src/main.js", "utf8");
 
   assert.doesNotMatch(main, /window\.print\(/);
-  assert.match(main, /await exportToPdfAs\(\)/);
+  assert.match(main, /case 'lumina_export_pdf':\s*void exportToPdfAs\(\)/);
   assert.match(main, /Export to PDF failed:/);
   assert.match(rust, /PDF_RENDER_TIMEOUT/);
   assert.match(rust, /\.spawn\(\)/);
@@ -81,7 +81,6 @@ test("startup update check is quiet and exposes an install badge", () => {
   assert.match(main, /checkForUpdate\(\{ background = false, force = false \} = \{\}\)/);
   assert.match(main, /checkForUpdate\(\{ background: true \}\)/);
   assert.match(main, /runUpdateCheckFromMenu/);
-  assert.match(main, /runInstallUpdateFromMenu/);
   assert.match(rust, /emit_lumina_menu_command/);
   assert.match(main, /handleVersionBadgeClick/);
   const versionBadgeClickFn = main.match(/async function handleVersionBadgeClick\(\) \{[\s\S]*?\n\s*\}/);
@@ -208,7 +207,7 @@ test("terminal and Claude share a resizable right-side rail", () => {
   assert.match(main, /reduceAgentChatEvent/);
   assert.match(rust, /cursor_agent_send/);
   assert.match(rust, /--continue/);
-  assert.match(main, /case 'lumina_toggle_agent':/);
+  assert.match(main, /case 'lumina_toggle_assistant':/);
   // One "Assistant" menu serves Claude, Cursor Agent, and Hermes; the webview
   // routes each action to the active provider.
   assert.match(rust, /SubmenuBuilder::new\(manager, "Assistant"\)/);

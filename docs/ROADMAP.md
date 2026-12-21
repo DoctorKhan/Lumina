@@ -48,6 +48,12 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-12-21: Menu bar follows the macOS standard layout (`build_app_menu` in
+  `src-tauri/src/lib.rs`): Hide/Services, a Find submenu, every pane under View,
+  the assistant picker under Assistant. Help opens in its own tab, new tabs start
+  empty, and Help > Keyboard Shortcuts (`src/keyboardShortcuts.ts`) must list
+  every menu shortcut (`test/app-menu.test.js`).
+
 - 2026-12-21: Background updates on macOS. A new release is downloaded and checked
   in the background (`src-tauri/src/app_update.rs`, `src/appUpdate.ts`); the badge
   then says "Restart to update". Without a download it falls back to `install.sh`.

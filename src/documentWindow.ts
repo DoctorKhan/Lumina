@@ -58,6 +58,11 @@ export function openDocumentWindow(
     });
 }
 
+/** Opens the bundled guide in a new tab, leaving this window's document alone. */
+export function openGuideWindow(): Promise<void> {
+    return invoke('open_guide_window');
+}
+
 /** Focuses another window that already shows `path`. False if none does. */
 export async function focusWindowWithDocument(path: string): Promise<boolean> {
     try {

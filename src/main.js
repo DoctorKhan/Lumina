@@ -8,6 +8,7 @@
             isPrimaryWindow,
             listenToWindow as listen,
             openDocumentWindow,
+            openGuideWindow,
             reportWindowDocument
         } from './documentWindow.ts';
         import { isMacOS, releasePageUrl } from './platform.ts';
@@ -20,6 +21,7 @@
         import { blockLines, collectBlockElements, relexProse, renderBlocks } from './previewBlocks.ts';
         import { nextMatchIndex, previousMatchIndex, previewTargetForMatch } from './findMatches.ts';
         import { clearPreviewFind, highlightPreviewFind } from './previewFind.ts';
+        import { showKeyboardShortcuts } from './keyboardShortcuts.ts';
         import { closeMenusOnEscape, makeKeyboardSplitter } from './uiAccessibility.ts';
         import { buildEditorContext, contextChipLabel, withEditorContext } from './llmContext.ts';
         import { ASSISTANT_PRESETS } from './assistantPresets.ts';
@@ -431,7 +433,8 @@ const maxRecentFilePaths = 10;
         let currentVersion = pkg.version;
         applyVersionLabel(pkg.version);
 
-        const initialValue = exampleMarkdown;
+        // Only the first window greets with the guide; new tabs start empty.
+        const initialValue = isPrimaryWindow ? exampleMarkdown : '';
 
         editor.load(initialValue);
         let lastPersistedContent = editor.value;
@@ -610,6 +613,7 @@ const maxRecentFilePaths = 10;
                     : outlinePaneReduce(outlineState, { type: 'Toggle' });
             localStorage.setItem(outlineVisibleKey, String(outlineState.visible));
             syncOutlineToggleButton();
+            syncAppMenu();
             if (!outlineState.visible) {
                 documentOutline?.classList.add('hidden');
                 return;
@@ -1160,6 +1164,18 @@ const maxRecentFilePaths = 10;
             editor.focus();
         }
 
+        // Help never replaces a document: it reuses only an empty, unchanged window.
+        function openExampleGuide() {
+            if (!currentFilePath && editor.value === exampleMarkdown) return;
+            if (isWindowPristine()) {
+                loadExampleGuide();
+                return;
+            }
+            openGuideWindow().catch((error) => {
+                setUpdateStatus(`Unable to open Lumina Help: ${error?.message || error}`);
+            });
+        }
+
         function dirname(path) {
             const cleanPath = String(path || '').replace(/\/+$/, '');
             const index = cleanPath.lastIndexOf('/');
@@ -1190,10 +1206,13 @@ function flushAppMenuSync(paths = readRecentFilePaths()) {
     invoke('sync_app_menu', {
         params: {
             paths,
+            outlineShown: outlineState.visible,
             sourceShown: !sourceCollapsed,
+            filesShown: filesVisible,
+            gitShown: gitVisible,
             terminalShown: terminalVisible,
-            claudeShown: claudeVisible,
-            agentShown: agentVisible
+            assistantShown: claudeVisible || agentVisible,
+            assistantProvider: activeAiProvider
         }
     }).catch((error) => {
         setUpdateStatus(`Unable to update menu: ${error?.message || error}`);
@@ -2581,31 +2600,21 @@ ${preview.outerHTML}
                 : null;
         }
 
-        async function exportToPdf() {
-            // Without a saved source path, ask for the destination explicitly.
-            // Avoid the native print API: on some macOS/WebKit/Tauri combinations the
-            // native print panel can abort the app while mutating window styles.
-            const outPath = defaultPdfPath();
-            if (!outPath) {
-                await exportToPdfAs();
-                return;
-            }
-            await renderPdfTo(outPath);
-        }
-
-        // "Export PDF As…": let the user choose the destination via a save dialog,
-        // defaulting next to the source document.
+        // "Export as PDF…": let the user choose the destination via a save dialog,
+        // defaulting next to the source document. Avoid the native print API: on
+        // some macOS/WebKit/Tauri combinations the native print panel can abort
+        // the app while mutating window styles.
         async function exportToPdfAs() {
             const suggested = defaultPdfPath();
             let chosen;
             try {
                 chosen = await saveDialog({
-                    title: 'Export PDF As',
+                    title: 'Export as PDF',
                     defaultPath: suggested || 'Untitled.pdf',
                     filters: [{ name: 'PDF', extensions: ['pdf'] }],
                 });
             } catch (error) {
-                setUpdateStatus(`Export PDF As failed: ${error?.message || error}`);
+                setUpdateStatus(`Export as PDF failed: ${error?.message || error}`);
                 return;
             }
             if (!chosen) return; // user cancelled
@@ -3279,22 +3288,6 @@ async function checkForUpdate({ background = false, force = false } = {}) {
             } catch (_) {
                 window.alert(`${dialog.title}\n\n${dialog.message}`);
             }
-        }
-
-        async function runInstallUpdateFromMenu() {
-            if (latestReleaseTag) {
-                await installDetectedUpdate();
-                return;
-            }
-
-            setUpdateStatus('Checking for updates before install…');
-            await checkForUpdate({ background: false, force: true });
-            if (latestReleaseTag) {
-                await installDetectedUpdate();
-                return;
-            }
-
-            setUpdateStatus('No installable release found in the git repository.');
         }
 
         async function handleVersionBadgeClick() {
@@ -4881,8 +4874,11 @@ async function replaceSelectionFromClipboard() {
         }
 
         function toggleActiveAiPane() {
-            if (isAgentPaneProvider(activeAiProvider)) void toggleAgent();
-            else void toggleClaude();
+            if (claudeVisible || agentVisible) {
+                if (claudeVisible) void toggleClaude(false);
+                if (agentVisible) void toggleAgent(false);
+            } else if (isAgentPaneProvider(activeAiProvider)) void toggleAgent(true);
+            else void toggleClaude(true);
         }
 
         function syncPaneToggleButtons() {
@@ -5597,6 +5593,12 @@ async function replaceSelectionFromClipboard() {
                 openRecentFile(Number(id.slice('lumina_open_recent_file:'.length)));
                 return;
             }
+            if (id.startsWith('lumina_ai_provider:')) {
+                // Sync even when nothing changed: macOS toggles the checkmark itself.
+                void setActiveAiProvider(id.slice('lumina_ai_provider:'.length))
+                    .finally(() => syncAppMenu());
+                return;
+            }
 
             switch (id) {
                 case 'lumina_new_file':
@@ -5614,6 +5616,9 @@ async function replaceSelectionFromClipboard() {
             case 'lumina_open_recent_file':
                 openRecentFile();
                 break;
+            case 'lumina_clear_recent':
+                writeRecentFilePaths([]);
+                break;
                 case 'lumina_save':
                     void saveDocument();
                     break;
@@ -5630,9 +5635,6 @@ async function replaceSelectionFromClipboard() {
                     convertLatexDelimiters();
                     break;
                 case 'lumina_export_pdf':
-                    void exportToPdf();
-                    break;
-                case 'lumina_export_pdf_as':
                     void exportToPdfAs();
                     break;
                 case 'lumina_undo':
@@ -5647,14 +5649,19 @@ async function replaceSelectionFromClipboard() {
                 case 'lumina_find_replace':
                     openFindBar({ replace: true });
                     break;
+                case 'lumina_find_next':
+                    if (findBarVisible) findNextMatch();
+                    else openFindBar({ seedFromSelection: false });
+                    break;
+                case 'lumina_find_previous':
+                    if (findBarVisible) findPreviousMatch();
+                    else openFindBar({ seedFromSelection: false });
+                    break;
                 case 'lumina_copy_html':
                     copyToClipboard();
                     break;
                 case 'lumina_check_updates':
                     void runUpdateCheckFromMenu();
-                    break;
-                case 'lumina_install_update':
-                    void runInstallUpdateFromMenu();
                     break;
                 case 'lumina_install_checkout':
                     installCurrentCheckout();
@@ -5665,11 +5672,17 @@ async function replaceSelectionFromClipboard() {
                 case 'lumina_toggle_terminal':
                     toggleTerminal();
                     break;
-                case 'lumina_toggle_claude':
-                    toggleClaude();
+                case 'lumina_toggle_outline':
+                    toggleOutlinePane();
                     break;
-                case 'lumina_toggle_agent':
-                    toggleAgent();
+                case 'lumina_toggle_files':
+                    void toggleFiles();
+                    break;
+                case 'lumina_toggle_git':
+                    void toggleGit();
+                    break;
+                case 'lumina_toggle_assistant':
+                    toggleActiveAiPane();
                     break;
             // The single Assistant menu routes to whichever provider is active
             // (Claude gets its own pane; Cursor Agent and Hermes share the Agent pane).
@@ -5688,7 +5701,10 @@ async function replaceSelectionFromClipboard() {
                 else void replaceAgentSelectionFromClipboard();
                 break;
                 case 'lumina_open_example_guide':
-                    loadExampleGuide();
+                    openExampleGuide();
+                    break;
+                case 'lumina_keyboard_shortcuts':
+                    showKeyboardShortcuts();
                     break;
                 case 'lumina_open_github':
                     openGithub();
@@ -7003,7 +7019,8 @@ document.addEventListener('click', (event) => {
                 return;
             }
 
-            if (mod && event.key.toLowerCase() === 'h' && editorFocused) {
+            // ⌘H hides the app on macOS; Ctrl+H is Replace elsewhere.
+            if (!isMacOS && mod && event.key.toLowerCase() === 'h' && editorFocused) {
                 event.preventDefault();
                 openFindBar({ replace: true, seedFromSelection: editor.hasFocus });
                 return;
@@ -7020,8 +7037,9 @@ document.addEventListener('click', (event) => {
             }
 
             if (mod && event.altKey && findBarVisible) {
-                const optionKey = { c: 'caseSensitive', w: 'wholeWord', r: 'regex' }[
-                    event.key.toLowerCase()
+                // `code`, because ⌥ changes `key` on macOS. ⌥⌘C is File > Copy Path.
+                const optionKey = { KeyA: 'caseSensitive', KeyW: 'wholeWord', KeyR: 'regex' }[
+                    event.code
                 ];
                 if (optionKey) {
                     event.preventDefault();
@@ -7144,6 +7162,11 @@ document.addEventListener('click', (event) => {
             const params = new URLSearchParams(window.location.search);
             const fileParam = params.get('file');
             const fileDisplayName = params.get('name');
+
+            if (params.has('guide')) {
+                loadExampleGuide();
+                return;
+            }
 
             if (!fileParam || !isAllowedInitialFileParam(fileParam)) {
                 if (await flushPendingOpenPathsFromBackend()) {

@@ -140,13 +140,23 @@ pub fn create_document_window(
     parent: Option<WebviewWindow>,
     as_tab: bool,
 ) -> Result<WebviewWindow, String> {
+    create_window_at(app, "index.html", path, parent, as_tab)
+}
+
+fn create_window_at(
+    app: &AppHandle,
+    url: &str,
+    path: Option<String>,
+    parent: Option<WebviewWindow>,
+    as_tab: bool,
+) -> Result<WebviewWindow, String> {
     let state = app.state::<DocumentWindows>();
     let label = state.next_label();
     if let Some(path) = path {
         state.queue(&label, path);
     }
 
-    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
         .title("Lumina")
         .inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
         .resizable(true);
@@ -258,6 +268,12 @@ pub fn open_document_window(
         .filter(|path| !path.is_empty())
         .map(|path| normalize_path(&path));
     create_document_window(&app, path, Some(window), tab.unwrap_or(true)).map(|_| ())
+}
+
+/// Opens the bundled guide in a new tab, so it never replaces a document.
+#[tauri::command(async)]
+pub fn open_guide_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
+    create_window_at(&app, "index.html?guide=1", None, Some(window), true).map(|_| ())
 }
 
 /// Focuses the window that already has `path` open. Returns false when no
