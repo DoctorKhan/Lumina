@@ -87,16 +87,9 @@ body {
     flex: 0 0 auto;
 }
 
-.app-toolbar-divider {
-    width: 1px;
-    height: 1.25rem;
-    margin: 0 0.25rem;
-    background: #1e293b;
-}
-
-.app-toolbar-divider:first-child,
-.preview-outline-toggle.hidden + .app-toolbar-divider {
-    display: none;
+.app-toolbar-panes button:disabled {
+    opacity: 0.4;
+    pointer-events: none;
 }
 
 /* Bottom status bar: transient messages on the left, document facts and the
@@ -1775,6 +1768,11 @@ body {
     line-height: 1.25;
 }
 
+.claude-action-menu button:disabled {
+    opacity: 0.45;
+    pointer-events: none;
+}
+
 .claude-action-menu button:hover {
     color: #ffffff;
     background: rgba(109, 40, 217, 0.55);
@@ -1807,8 +1805,23 @@ body {
 }
 
 .ai-toggle-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
     min-width: 1.75rem;
     line-height: 1;
+}
+
+.ai-toggle-label {
+    font-size: 0.78rem;
+    white-space: nowrap;
+}
+
+/* Narrow windows: leave the room to the filename; the tooltip has the name. */
+@media (max-width: 640px) {
+    .ai-toggle-label {
+        display: none;
+    }
 }
 
 .ai-toggle-chevron {

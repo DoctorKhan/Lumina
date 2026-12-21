@@ -25,13 +25,15 @@ test("releaseCommandPlan refreshes only Lumina's Cargo.lock entry and stages onl
   assert.ok(!plan.some(([, args]) => args.includes("-A") || args.includes("generate-lockfile")));
 });
 
-test("releaseCommandPlan publishes a GitHub Release marked latest", () => {
+test("a release becomes latest only once its macOS download is attached", () => {
   const plan = releaseCommandPlan({ branch: "main", tag: "v0.2.5", nextVersion: "0.2.5" });
   const githubReleaseCommand = plan.at(-1);
   assert.equal(githubReleaseCommand[0], "gh");
   assert.deepEqual(githubReleaseCommand[1].slice(0, 3), ["release", "create", "v0.2.5"]);
   assert.ok(githubReleaseCommand[1].includes("--verify-tag"));
-  assert.ok(githubReleaseCommand[1].includes("--latest"));
+  assert.ok(githubReleaseCommand[1].includes("--latest=false"));
+  const workflow = fs.readFileSync(".github/workflows/release.yml", "utf8");
+  assert.match(workflow, /Build and upload[\s\S]*Mark as latest[\s\S]*gh release edit "\$TAG" --latest/);
 });
 
 test("Cargo.lock lumina package version matches Cargo.toml", () => {

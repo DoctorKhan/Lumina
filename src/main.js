@@ -15,19 +15,20 @@
         import { relaunch } from '@tauri-apps/plugin-process';
         import { open as openDialog, save as saveDialog, message as messageDialog, ask as askDialog } from '@tauri-apps/plugin-dialog';
         import { updateCheckDialog } from './updateCheckDialog.ts';
-        import { installPreparedUpdate, prepareUpdate, updateBadge } from './appUpdate.ts';
+        import { installPreparedUpdate, PENDING_RETRY_MS, prepareUpdate, updateBadge } from './appUpdate.ts';
         import { createOwnWriteTracker } from './ownWrites.ts';
         import { SourceEditor } from './sourceEditor.ts';
         import { blockLines, collectBlockElements, relexProse, renderBlocks } from './previewBlocks.ts';
         import { nextMatchIndex, previousMatchIndex, previewTargetForMatch } from './findMatches.ts';
         import { clearPreviewFind, highlightPreviewFind } from './previewFind.ts';
-        import { showKeyboardShortcuts } from './keyboardShortcuts.ts';
+        import { paneToggleTitle, showKeyboardShortcuts } from './keyboardShortcuts.ts';
+        import { isTextField, unavailableCommands } from './commandAvailability.ts';
         import { closeMenusOnEscape, makeKeyboardSplitter } from './uiAccessibility.ts';
         import { buildEditorContext, contextChipLabel, withEditorContext } from './llmContext.ts';
         import { ASSISTANT_PRESETS } from './assistantPresets.ts';
         import { baselineForTurn, isAssistantEdit } from './assistantEdits.ts';
         import { runEditorTool } from './editorMcpTools.ts';
-import { compareVersions, isInstallableFromGitHub, parseVersion, selectLatestUpdateTag } from './update.js';
+import { compareVersions, parseVersion, selectLatestUpdateTag } from './update.js';
         import {
             createInstallProgressState,
             processInstallProgressLine
@@ -225,6 +226,7 @@ const shareRepoLink = document.getElementById('share-repo-link');
         const toggleTerminalBtn = document.getElementById('toggle-terminal-btn');
         const toggleAiWrap = document.getElementById('ai-toggle-wrap');
         const toggleAiBtn = document.getElementById('toggle-ai-btn');
+        const toggleAiLabel = document.getElementById('toggle-ai-label');
         const toggleAiMenuBtn = document.getElementById('toggle-ai-menu-btn');
         const toggleAiMenu = document.getElementById('toggle-ai-menu');
 const claudePresetsBtn = document.getElementById('claude-presets-btn');
@@ -594,12 +596,15 @@ const maxRecentFilePaths = 10;
 
         function syncOutlineToggleButton(state = outlineState) {
             if (!toggleOutlineBtn) return;
-            toggleOutlineBtn.classList.toggle('hidden', !state.hasContent);
+            toggleOutlineBtn.disabled = !state.hasContent;
             toggleOutlineBtn.setAttribute(
                 'aria-pressed',
                 String(state.shown)
             );
-            toggleOutlineBtn.title = state.visible ? 'Hide outline' : 'Show outline';
+            toggleOutlineBtn.title = state.hasContent
+                ? paneToggleTitle('Outline', state.shown)
+                : 'Outline (needs at least two headings)';
+            scheduleCommandAvailability();
         }
 
         function isOutlinePaneShown(state = outlineState) {
@@ -1212,7 +1217,8 @@ function flushAppMenuSync(paths = readRecentFilePaths()) {
             gitShown: gitVisible,
             terminalShown: terminalVisible,
             assistantShown: claudeVisible || agentVisible,
-            assistantProvider: activeAiProvider
+            assistantProvider: activeAiProvider,
+            unavailable: refreshUnavailableCommands()
         }
     }).catch((error) => {
         setUpdateStatus(`Unable to update menu: ${error?.message || error}`);
@@ -1230,6 +1236,57 @@ function syncAppMenu(paths = readRecentFilePaths(), { immediate = false } = {}) 
     }
     clearTimeout(appMenuSyncTimer);
     appMenuSyncTimer = setTimeout(() => flushAppMenuSync(), APP_MENU_SYNC_DEBOUNCE_MS);
+}
+
+let unavailableCommandsKey = null;
+let commandAvailabilityFrame = null;
+
+function lastOpenedPath() {
+    return localStorage.getItem(lastOpenedFilePathKey) || readRecentFilePaths()[0] || null;
+}
+
+/** Recomputes unavailable commands and disables the matching in-app buttons. */
+function refreshUnavailableCommands() {
+    const typingElsewhere = isTextField(document.activeElement);
+    const lastPath = lastOpenedPath();
+    const unavailable = unavailableCommands({
+        hasPath: Boolean(currentFilePath),
+        hasText: editor.value.length > 0,
+        hasSelection: editor.selectionStart !== editor.selectionEnd,
+        hasHeadings: outlineState.hasContent,
+        canUndo: typingElsewhere || editor.canUndo,
+        canRedo: typingElsewhere || editor.canRedo,
+        canReopenLast: Boolean(lastPath) && lastPath !== currentFilePath,
+        hasRecentFiles: readRecentFilePaths().length > 0,
+        hasAssistantFile: Boolean(
+            activeAiProvider === 'claude' ? claudeWorkspaceFilePath : agentWorkspaceFilePath
+        )
+    });
+    unavailableCommandsKey = unavailable.join();
+    for (const button of [claudePullFileBtn, agentPullFileBtn]) {
+        if (button) button.disabled = unavailable.includes('lumina_ai_pull_file');
+    }
+    for (const button of [claudeReplaceSelectionBtn, agentReplaceSelectionBtn]) {
+        if (button) button.disabled = unavailable.includes('lumina_ai_apply_clipboard');
+    }
+    return unavailable;
+}
+
+// Cheap enough to call after any key, click or document change: the native
+// menu is only touched when a command actually becomes available or not.
+function scheduleCommandAvailability() {
+    if (commandAvailabilityFrame != null) return;
+    commandAvailabilityFrame = requestAnimationFrame(() => {
+        commandAvailabilityFrame = null;
+        const before = unavailableCommandsKey;
+        const unavailable = refreshUnavailableCommands();
+        if (unavailableCommandsKey === before) return;
+        // The menu bar belongs to the focused window; others sync on focus.
+        if (!document.hasFocus()) return;
+        invoke('set_unavailable_commands', { unavailable }).catch(() => {
+            unavailableCommandsKey = null;
+        });
+    });
 }
 
 function writeRecentFilePaths(paths) {
@@ -1662,6 +1719,7 @@ function currentRecoveryPath() {
 
 // Title, file proxy icon, and unsaved dot of this native window/tab.
 function syncWindowDocument() {
+    scheduleCommandAvailability();
     reportWindowDocument({
         path: currentFilePath,
         fallbackName: !currentFilePath && editor.value === exampleMarkdown ? 'Lumina Help' : '',
@@ -2045,6 +2103,18 @@ async function flushPendingOpenPathsFromBackend() {
         }
     }
     return true;
+}
+
+/** Menu command: unlike startup, never loads over the open document. */
+async function reopenLastFile() {
+    const path = lastOpenedPath();
+    if (!path) return;
+    try {
+        await openDocument(path);
+    } catch (error) {
+        setFilenameLabel('Untitled');
+        setUpdateStatus(`Unable to reopen ${basename(path)}: ${error?.message || error}`);
+    }
 }
 
 async function openLastOpenedFile() {
@@ -2657,11 +2727,15 @@ ${preview.outerHTML}
         }
 
 let preparedUpdateTag = null;
+let pendingUpdateTimer = null;
+/** The latest check's background download, or null when up to date. */
+let updatePreparation = null;
 
 function showInstallUpdateBadge(tagName, stage = 'manual') {
-    const { label, title } = updateBadge(tagName, stage);
-    installUpdateBadge.textContent = label;
-    installUpdateBadge.title = title;
+    const badge = updateBadge(tagName, stage);
+    if (!badge) return hideInstallUpdateBadge();
+    installUpdateBadge.textContent = badge.label;
+    installUpdateBadge.title = badge.title;
     installUpdateBadge.disabled = stage === 'preparing';
     installUpdateBadge.classList.remove('hidden');
 }
@@ -3167,9 +3241,8 @@ async function checkForUpdate({ background = false, force = false } = {}) {
             }
 
             updateCheckInProgress = true;
-            latestReleaseTag = null;
+            updatePreparation = null;
             lastUpdateCheckOutcome = null;
-    hideInstallUpdateBadge();
     if (!background) {
         setUpdateStatus('Checking for updates…');
     }
@@ -3193,33 +3266,17 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                     latestTag,
                     currentVersion
                 };
-                if (isInstallableFromGitHub(latestTag, currentVersion)) {
+                if (versionCmp > 0) {
                     latestReleaseTag = latestTag;
-                    if (versionCmp > 0) {
-                        setUpdateStatus(`Update available: ${latestTag} (${source})`);
-                        void prepareDetectedUpdate(latestTag);
-                        return true;
-                    }
-                    if (!background) {
-                        showInstallUpdateBadge(latestTag);
-                        setUpdateStatus(
-                            `Latest ${source} is ${latestTag}; click Install to rebuild from GitHub.`
-                        );
-                    } else {
-                        hideInstallUpdateBadge();
-                    }
+                    updatePreparation = prepareDetectedUpdate(latestTag, { background });
                     return true;
                 }
-
-            hideInstallUpdateBadge();
-            latestReleaseTag = null;
-            if (!background) {
-                setUpdateStatus(`Up to date: v${currentVersion}; latest ${source} is ${latestTag}`);
-            }
-            return false;
+                latestReleaseTag = null;
+                hideInstallUpdateBadge();
+                if (!background) setUpdateStatus(`Lumina ${currentVersion} is the latest version.`);
+                return false;
             } catch (error) {
         lastUpdateCheckOutcome = { kind: 'failed', error: String(error?.message || error) };
-        hideInstallUpdateBadge();
         if (!background) {
             setUpdateStatus(`Update check failed: ${error?.message || error}`);
         }
@@ -3234,13 +3291,37 @@ async function checkForUpdate({ background = false, force = false } = {}) {
         }
 
         // Downloads a new version in the background; the badge follows along.
-        async function prepareDetectedUpdate(tag) {
-            showInstallUpdateBadge(tag, 'preparing');
+        async function prepareDetectedUpdate(tag, { background = true } = {}) {
+            clearTimeout(pendingUpdateTimer);
+            // Most checks find nothing to download, so only a wait shows a badge.
+            const showProgress = setTimeout(() => {
+                if (latestReleaseTag === tag) showInstallUpdateBadge(tag, 'preparing');
+            }, 1500);
             const stage = await prepareUpdate(tag);
+            clearTimeout(showProgress);
+            if (latestReleaseTag !== tag) return stage;
+            if (stage === 'pending') {
+                pendingUpdateTimer = setTimeout(
+                    () => void checkForUpdate({ background: true }),
+                    PENDING_RETRY_MS
+                );
+                if (!background) {
+                    setUpdateStatus(`Lumina ${tag} is being built. It downloads by itself when ready.`);
+                }
+                // An older update that is already downloaded stays on offer.
+                latestReleaseTag = preparedUpdateTag;
+                if (preparedUpdateTag) showInstallUpdateBadge(preparedUpdateTag, 'ready');
+                else hideInstallUpdateBadge();
+                return stage;
+            }
             preparedUpdateTag = stage === 'ready' ? tag : null;
-            if (latestReleaseTag !== tag) return;
             showInstallUpdateBadge(tag, stage);
-            if (stage === 'ready') setUpdateStatus(`Lumina ${tag} is ready. Restart to update.`);
+            setUpdateStatus(
+                stage === 'ready'
+                    ? `Lumina ${tag} is ready. Restart to update.`
+                    : `Update available: ${tag}`
+            );
+            return stage;
         }
 
         // Returns false when the update has to go through the installer instead.
@@ -3265,10 +3346,17 @@ async function checkForUpdate({ background = false, force = false } = {}) {
 
         async function runUpdateCheckFromMenu() {
             await checkForUpdate({ background: false, force: true });
-            const outcome = lastUpdateCheckOutcome ?? {
+            const tag = lastUpdateCheckOutcome?.latestTag;
+            const stage = await updatePreparation;
+            if (stage === 'ready') {
+                await installPreparedAndRelaunch(tag);
+                return;
+            }
+            const checked = lastUpdateCheckOutcome ?? {
                 kind: 'failed',
                 error: updateStatus?.textContent || 'The update check did not finish.'
             };
+            const outcome = stage === 'pending' ? { ...checked, kind: 'pending' } : checked;
             const dialog = updateCheckDialog(outcome);
             try {
                 if (dialog.offerInstall && latestReleaseTag) {
@@ -3319,12 +3407,8 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                 return;
             }
 
-            const sameVersion = compareVersions(latestReleaseTag, currentVersion) === 0;
             const confirmed = alreadyConfirmed || window.confirm(
-                (sameVersion
-                    ? `Reinstall Lumina ${latestReleaseTag} from GitHub?`
-                    : `Install Lumina ${latestReleaseTag} from GitHub?`) +
-                    '\n\n' +
+                `Install Lumina ${latestReleaseTag} from GitHub?\n\n` +
                     'This downloads the prebuilt app from the GitHub release, usually in under a minute. ' +
                     'If the release has no download, it rebuilds the app from source instead, which can take many minutes.'
             );
@@ -4802,17 +4886,17 @@ async function replaceSelectionFromClipboard() {
         function syncAiToggleButton() {
             if (!toggleAiBtn || !toggleAiWrap) return;
             const isAgent = isAgentPaneProvider(activeAiProvider);
-            const label = activeAiProvider === 'hermes' ? 'H' : isAgent ? 'A' : 'C';
             const name = isAgent ? agentProviderName() : 'Claude';
             const paneOpen = isAgent ? agentVisible : claudeVisible;
 
-            toggleAiBtn.textContent = label;
+            toggleAiLabel.textContent = name;
             toggleAiWrap.classList.toggle('ai-provider-agent', isAgent);
             toggleAiWrap.classList.toggle('ai-provider-claude', !isAgent);
             toggleAiBtn.classList.toggle('ai-toggle-active', paneOpen);
             toggleAiMenuBtn?.classList.toggle('ai-toggle-active', paneOpen);
             toggleAiBtn.setAttribute('aria-pressed', String(paneOpen));
-            toggleAiBtn.title = paneOpen ? `Hide ${name}` : `Show ${name}`;
+            toggleAiBtn.title = paneToggleTitle('Assistant', paneOpen, name);
+            toggleAiBtn.setAttribute('aria-label', `Toggle ${name} pane`);
 
             if (toggleAiMenu) {
                 for (const item of toggleAiMenu.querySelectorAll('[data-ai-provider]')) {
@@ -4888,10 +4972,10 @@ async function replaceSelectionFromClipboard() {
             syncAiToggleButton();
             setPaneToggleState(toggleGitBtn, gitVisible, ['ring-1', 'ring-emerald-500/40']);
             setPaneToggleState(toggleFilesBtn, filesVisible, ['ring-1', 'ring-sky-500/40']);
-            toggleSourceBtn.title = sourceCollapsed ? 'Show source pane' : 'Hide source pane';
-            toggleTerminalBtn.title = terminalVisible ? 'Hide terminal' : 'Show terminal';
-            toggleGitBtn.title = gitVisible ? 'Hide Git' : 'Show Git';
-            toggleFilesBtn.title = filesVisible ? 'Hide Files' : 'Show Files';
+            toggleSourceBtn.title = paneToggleTitle('Source', !sourceCollapsed);
+            toggleTerminalBtn.title = paneToggleTitle('Terminal', terminalVisible);
+            toggleGitBtn.title = paneToggleTitle('Git', gitVisible);
+            toggleFilesBtn.title = paneToggleTitle('Files', filesVisible);
             syncAppMenu();
         }
 
@@ -5611,7 +5695,7 @@ async function replaceSelectionFromClipboard() {
                     openFileWithDialog();
                     break;
             case 'lumina_open_last_file':
-                openLastOpenedFile();
+                void reopenLastFile();
                 break;
             case 'lumina_open_recent_file':
                 openRecentFile();
@@ -5638,10 +5722,14 @@ async function replaceSelectionFromClipboard() {
                     void exportToPdfAs();
                     break;
                 case 'lumina_undo':
-                    undoEditor();
+                    if (isTextField(document.activeElement)) document.execCommand('undo');
+                    else undoEditor();
+                    scheduleCommandAvailability();
                     break;
                 case 'lumina_redo':
-                    redoEditor();
+                    if (isTextField(document.activeElement)) document.execCommand('redo');
+                    else redoEditor();
+                    scheduleCommandAvailability();
                     break;
                 case 'lumina_find':
                     openFindBar({ replace: false });
@@ -5821,7 +5909,11 @@ for (const type of ['select', 'keyup', 'mouseup', 'focus']) {
 }
 document.addEventListener('selectionchange', () => {
     if (editor.hasFocus) scheduleAssistantContextChips();
+    scheduleCommandAvailability();
 });
+for (const type of ['keyup', 'mouseup', 'focusin', 'focusout']) {
+    document.addEventListener(type, scheduleCommandAvailability, true);
+}
 claudeApplyMenuBtn.addEventListener('click', (event) => {
     event.stopPropagation();
     const isHidden = claudeApplyMenu.classList.toggle('hidden');
@@ -7223,8 +7315,7 @@ document.addEventListener('click', (event) => {
 
         void bootstrap();
 
-        // Look again now and then: Lumina often stays open for days, and a new
-        // release's download only appears once its build finishes.
+        // Look again now and then: Lumina often stays open for days.
         const updateCheckIntervalMs = 60 * 60 * 1000;
         setInterval(() => {
             if (preparedUpdateTag) return;

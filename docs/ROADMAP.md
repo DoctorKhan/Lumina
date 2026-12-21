@@ -48,6 +48,11 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-12-21: Commands that can do nothing are grayed out: rules in
+  `src/commandAvailability.ts`, applied to the native menu by `apply_unavailable`.
+  Toolbar panes follow the View menu's order and names, and the assistant button
+  shows its name. Reopen Last File no longer loads over the open document.
+
 - 2026-12-21: Menu bar follows the macOS standard layout (`build_app_menu` in
   `src-tauri/src/lib.rs`): Hide/Services, a Find submenu, every pane under View,
   the assistant picker under Assistant. Help opens in its own tab, new tabs start
@@ -56,7 +61,9 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 - 2026-12-21: Background updates on macOS. A new release is downloaded and checked
   in the background (`src-tauri/src/app_update.rs`, `src/appUpdate.ts`); the badge
-  then says "Restart to update". Without a download it falls back to `install.sh`.
+  then says "Restart to update". A release whose download is still being built is
+  `pending`: nothing is offered and the app looks again every 2 minutes. Only if
+  the download never appears (1 hour) does it fall back to `install.sh`.
 
 - 2026-12-21: Large documents. The source pane is CodeMirror behind
   `src/sourceEditor.ts` (replaces the textarea, its measuring mirrors and the

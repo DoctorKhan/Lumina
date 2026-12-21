@@ -30,7 +30,8 @@ use std::{
 use std::collections::hash_map::DefaultHasher;
 use tauri::{
     menu::{
-        AboutMetadata, CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder,
+        AboutMetadata, CheckMenuItemBuilder, Menu, MenuBuilder, MenuItemBuilder, MenuItemKind,
+        SubmenuBuilder,
     },
     AppHandle, Emitter, EventTarget, Manager, Runtime, State, WebviewWindow, Wry,
 };
@@ -278,6 +279,8 @@ struct AppMenuParams {
     terminal_shown: bool,
     assistant_shown: bool,
     assistant_provider: String,
+    /// Commands to gray out, from `src/commandAvailability.ts`.
+    unavailable: Vec<String>,
 }
 
 impl Default for AppMenuParams {
@@ -292,6 +295,7 @@ impl Default for AppMenuParams {
             terminal_shown: false,
             assistant_shown: false,
             assistant_provider: String::new(),
+            unavailable: Vec::new(),
         }
     }
 }
@@ -2625,7 +2629,34 @@ fn unwatch_source_checkout(
 #[tauri::command]
 fn sync_app_menu(app: AppHandle<Wry>, params: AppMenuParams) -> Result<(), String> {
     let menu = build_app_menu(&app, &params).map_err(|error| error.to_string())?;
+    let items = menu.items().map_err(|error| error.to_string())?;
+    apply_unavailable(&items, &params.unavailable).map_err(|error| error.to_string())?;
     install_app_menu(&app, menu).map_err(|error| error.to_string())
+}
+
+/// Grays out `unavailable` commands and enables the rest, submenus included.
+fn apply_unavailable(items: &[MenuItemKind<Wry>], unavailable: &[String]) -> tauri::Result<()> {
+    for item in items {
+        let id = item.id().as_ref();
+        let enabled = !unavailable.iter().any(|command| command == id);
+        match item {
+            MenuItemKind::Submenu(submenu) => apply_unavailable(&submenu.items()?, unavailable)?,
+            MenuItemKind::MenuItem(item) if is_lumina_menu_id(id) => item.set_enabled(enabled)?,
+            MenuItemKind::Check(item) if is_lumina_menu_id(id) => item.set_enabled(enabled)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Updates availability in place, without rebuilding the menu bar.
+#[tauri::command]
+fn set_unavailable_commands(app: AppHandle<Wry>, unavailable: Vec<String>) -> Result<(), String> {
+    let Some(menu) = app.menu() else {
+        return Ok(());
+    };
+    let items = menu.items().map_err(|error| error.to_string())?;
+    apply_unavailable(&items, &unavailable).map_err(|error| error.to_string())
 }
 
 fn install_app_menu(app: &AppHandle, menu: Menu<Wry>) -> tauri::Result<()> {
@@ -3336,6 +3367,7 @@ pub fn run() {
             export_pdf,
             reveal_in_file_manager,
             sync_app_menu,
+            set_unavailable_commands,
             document_windows::drain_pending_open_paths,
             document_windows::open_document_window,
             document_windows::open_guide_window,

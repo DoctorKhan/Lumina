@@ -225,7 +225,9 @@ export function releaseCommandPlan({ branch, tag, nextVersion }) {
         "create",
         tag,
         "--verify-tag",
-        "--latest",
+        // The build workflow marks it latest once the macOS download is attached,
+        // so "latest" never points at a release with nothing to download.
+        "--latest=false",
         "--title",
         `Lumina ${tag}`,
         "--notes",

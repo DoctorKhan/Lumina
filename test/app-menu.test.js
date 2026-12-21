@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
-import { SHORTCUT_GROUPS, formatShortcut } from "../src/keyboardShortcuts.ts";
+import { unavailableCommands } from "../src/commandAvailability.ts";
+import { SHORTCUT_GROUPS, formatShortcut, paneShortcut } from "../src/keyboardShortcuts.ts";
 
 const rust = fs.readFileSync("src-tauri/src/lib.rs", "utf8");
 const main = fs.readFileSync("src/main.js", "utf8");
@@ -44,4 +45,37 @@ test("⌘H is left to macOS and the app menu offers Hide", () => {
 
 test("only the first window starts with the guide; new tabs start empty", () => {
   assert.match(main, /const initialValue = isPrimaryWindow \? exampleMarkdown : ''/);
+});
+
+const everything = {
+  hasPath: true, hasText: true, hasSelection: true, hasHeadings: true, canUndo: true,
+  canRedo: true, canReopenLast: true, hasRecentFiles: true, hasAssistantFile: true,
+};
+
+test("commands are grayed out only while they can do nothing", () => {
+  assert.deepEqual(unavailableCommands(everything), []);
+  assert.deepEqual(unavailableCommands({ ...everything, hasPath: false }), ["lumina_revert", "lumina_copy_path"]);
+  assert.deepEqual(unavailableCommands({ ...everything, hasSelection: false }), [
+    "lumina_ai_context",
+    "lumina_ai_apply_clipboard",
+  ]);
+  const nothing = Object.fromEntries(Object.keys(everything).map((key) => [key, false]));
+  for (const id of unavailableCommands(nothing)) {
+    assert.ok(rust.includes(`"${id}"`), `${id} is not a menu command`);
+  }
+});
+
+test("toolbar panes follow the View menu's order", () => {
+  const html = fs.readFileSync("index.html", "utf8");
+  const view = SHORTCUT_GROUPS.find((group) => group.title === "View").shortcuts.map(([, name]) => name);
+  const buttons = [...html.matchAll(/id="toggle-(outline|source|files|git|terminal|ai)-btn"/g)].map((m) => m[1]);
+  assert.deepEqual(buttons, view.map((name) => (name === "Assistant" ? "ai" : name.toLowerCase())));
+  const inMenu = [...menu.matchAll(/MENU_TOGGLE_\w+,\s*"(\w+)"/g)].map((m) => m[1]);
+  assert.deepEqual(inMenu, view);
+  assert.equal(paneShortcut("Files", true), "⌥⌘3");
+});
+
+test("Reopen Last File does not load over the open document", () => {
+  assert.match(main, /case 'lumina_open_last_file':\s*void reopenLastFile\(\)/);
+  assert.match(main, /async function reopenLastFile\(\) \{[\s\S]*?await openDocument\(path\)/);
 });

@@ -6,7 +6,7 @@
 // key near the end of a 640 KB book). CodeMirror only lays out what is on
 // screen, and knows the exact position of every line for jumps and scroll sync.
 
-import { history, isolateHistory, redo, standardKeymap, undo } from '@codemirror/commands';
+import { history, isolateHistory, redo, redoDepth, standardKeymap, undo, undoDepth } from '@codemirror/commands';
 import {
     Annotation,
     EditorState,
@@ -166,6 +166,14 @@ export class SourceEditor {
 
     redo(): boolean {
         return redo(this.view);
+    }
+
+    get canUndo(): boolean {
+        return undoDepth(this.view.state) > 0;
+    }
+
+    get canRedo(): boolean {
+        return redoDepth(this.view.state) > 0;
     }
 
     /** Makes the next change its own undo step. */

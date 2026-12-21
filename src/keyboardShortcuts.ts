@@ -61,6 +61,18 @@ export function formatShortcut(accelerator: string, mac: boolean = isMacOS): str
     ].join('');
 }
 
+/** The formatted shortcut for a View-menu pane, e.g. `⌥⌘3` for Files. */
+export function paneShortcut(pane: string, mac: boolean = isMacOS): string {
+    const view = SHORTCUT_GROUPS.find((group) => group.title === 'View');
+    const entry = view?.shortcuts.find(([, label]) => label === pane);
+    return entry ? formatShortcut(entry[0], mac) : '';
+}
+
+/** Toolbar tooltip: `Show Files (⌥⌘3)`. */
+export function paneToggleTitle(pane: string, shown: boolean, name: string = pane): string {
+    return `${shown ? 'Hide' : 'Show'} ${name} (${paneShortcut(pane)})`;
+}
+
 let openDialog: HTMLDialogElement | null = null;
 
 export function showKeyboardShortcuts(): void {

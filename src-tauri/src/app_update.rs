@@ -1,8 +1,9 @@
 //! Background updates (macOS): download a release's prebuilt app and unpack it
 //! ahead of time, so installing is only a swap and a restart.
 //!
-//! Nothing outside the cache directory changes until the user installs. If a
-//! release has no download, the frontend falls back to `install.sh`.
+//! Nothing outside the cache directory changes until the user installs. A
+//! release's tag exists several minutes before its download does, so a missing
+//! download means `Pending`, not failure: the frontend asks again shortly.
 
 use std::{
     fs,
@@ -21,6 +22,17 @@ const RELEASES: &str = "https://github.com/DoctorKhan/Lumina/releases/download";
 /// they must not write the same files at once.
 #[derive(Default)]
 pub struct UpdateLock(Mutex<()>);
+
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Stage {
+    /// Downloaded and checked.
+    Ready,
+    /// The release exists, but its download hasn't been uploaded yet.
+    Pending,
+    /// This copy of Lumina can't update itself.
+    Manual,
+}
 
 /// `vX.Y.Z` only: the tag becomes part of a URL and a path.
 fn version_of(tag: &str) -> Result<&str, String> {
@@ -82,12 +94,34 @@ fn unpack(dmg: &Path, mount: &Path, app: &Path) -> Result<(), String> {
     copied.map(|_| ())
 }
 
+/// Whether GitHub has the file. It redirects to files that exist, so the
+/// redirect is the answer and isn't followed.
+fn is_uploaded(url: &str) -> Result<bool, String> {
+    let status = run(
+        "/usr/bin/curl",
+        &[
+            "-sSI", "--proto", "=https", "--connect-timeout", "30", "--max-time", "60",
+            "-o", "/dev/null", "-w", "%{http_code}", url,
+        ],
+    )?;
+    match status.as_str() {
+        "200" | "302" => Ok(true),
+        "404" => Ok(false),
+        other => Err(format!("GitHub returned {other} for the download")),
+    }
+}
+
 /// Downloads and unpacks `tag` into `updates`, unless it is already there.
-fn prepare(updates: &Path, tag: &str) -> Result<(), String> {
+fn prepare(updates: &Path, tag: &str) -> Result<Stage, String> {
     let version = version_of(tag)?;
     let ready = updates.join(tag);
     if verify_app(&ready.join(APP_NAME), version).is_ok() {
-        return Ok(());
+        return Ok(Stage::Ready);
+    }
+    let url = format!("{RELEASES}/{tag}/Lumina_{version}_universal.dmg");
+    // Asked before clearing anything: an older update that is ready stays ready.
+    if !is_uploaded(&url)? {
+        return Ok(Stage::Pending);
     }
     // Only the latest update is worth keeping; this also clears partial ones.
     if updates.exists() {
@@ -97,7 +131,6 @@ fn prepare(updates: &Path, tag: &str) -> Result<(), String> {
     fs::create_dir_all(&work).map_err(|error| error.to_string())?;
 
     let dmg = work.join("Lumina.dmg");
-    let url = format!("{RELEASES}/{tag}/Lumina_{version}_universal.dmg");
     run(
         "/usr/bin/curl",
         &[
@@ -110,7 +143,8 @@ fn prepare(updates: &Path, tag: &str) -> Result<(), String> {
     verify_app(&app, version)?;
     let _ = fs::remove_file(&dmg);
     // Renamed into place last, so `ready` never holds a half-copied app.
-    fs::rename(&work, &ready).map_err(|error| error.to_string())
+    fs::rename(&work, &ready).map_err(|error| error.to_string())?;
+    Ok(Stage::Ready)
 }
 
 /// Replaces `installed` with `staged`, putting the old app back on failure.
@@ -147,18 +181,18 @@ fn is_installed_app() -> bool {
         && std::env::current_exe().is_ok_and(|exe| exe.starts_with(INSTALLED_APP))
 }
 
-/// Gets `tag` ready to install. Returns false where this copy can't self-update.
+/// Gets `tag` ready to install, as far as that is possible right now.
 #[tauri::command(async)]
 pub fn prepare_update(
     app: AppHandle,
     lock: State<'_, UpdateLock>,
     tag: String,
-) -> Result<bool, String> {
+) -> Result<Stage, String> {
     if !is_installed_app() {
-        return Ok(false);
+        return Ok(Stage::Manual);
     }
     let _guard = lock.0.lock().unwrap_or_else(PoisonError::into_inner);
-    prepare(&updates_dir(&app)?, &tag).map(|()| true)
+    prepare(&updates_dir(&app)?, &tag)
 }
 
 /// Puts the prepared update in /Applications. The caller then relaunches.
@@ -226,12 +260,14 @@ mod tests {
     #[ignore = "needs the network"]
     fn a_real_release_prepares_and_is_reused() {
         let updates = scratch("real").join("updates");
-        prepare(&updates, "v0.6.1").unwrap();
+        assert_eq!(prepare(&updates, "v0.6.1"), Ok(Stage::Ready));
         verify_app(&updates.join("v0.6.1").join(APP_NAME), "0.6.1").unwrap();
         let started = std::time::Instant::now();
         prepare(&updates, "v0.6.1").unwrap();
         assert!(started.elapsed().as_secs() < 2, "a ready update is not downloaded again");
-        assert!(prepare(&updates, "v0.0.0").is_err());
+        // A release without a download yet leaves the prepared one alone.
+        assert_eq!(prepare(&updates, "v0.0.0"), Ok(Stage::Pending));
+        verify_app(&updates.join("v0.6.1").join(APP_NAME), "0.6.1").unwrap();
         fs::remove_dir_all(updates.parent().unwrap()).unwrap();
     }
 }

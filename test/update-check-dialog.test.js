@@ -21,3 +21,9 @@ test('failures surface the error', () => {
     assert.equal(d.offerInstall, false);
     assert.match(d.message, /403/);
 });
+
+test('a release still being built does not offer an install', () => {
+    const d = updateCheckDialog({ kind: 'pending', latestTag: 'v0.6.5', currentVersion: '0.6.4' });
+    assert.equal(d.offerInstall, false);
+    assert.match(d.message, /0\.6\.5 was just released and is still being built/);
+});

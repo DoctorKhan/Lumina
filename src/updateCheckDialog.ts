@@ -4,6 +4,8 @@
 
 export type UpdateCheckOutcome =
     | { kind: 'available'; latestTag: string; currentVersion: string }
+    /** Released, but its download is still being built. */
+    | { kind: 'pending'; latestTag: string; currentVersion: string }
     | { kind: 'current'; latestTag: string; currentVersion: string }
     | { kind: 'none' }
     | { kind: 'failed'; error: string };
@@ -29,6 +31,15 @@ export function updateCheckDialog(outcome: UpdateCheckOutcome): UpdateCheckDialo
                     `(you have ${bare(outcome.currentVersion)}).\n\n` +
                     'Installing downloads the prebuilt app and restarts Lumina.',
                 offerInstall: true
+            };
+        case 'pending':
+            return {
+                title: 'Update on Its Way',
+                message:
+                    `Lumina ${bare(outcome.latestTag)} was just released and is still being built ` +
+                    `(you have ${bare(outcome.currentVersion)}).\n\n` +
+                    'Lumina downloads it by itself and tells you when it’s ready to install.',
+                offerInstall: false
             };
         case 'current':
             return {

@@ -6,11 +6,14 @@ Lumina is a Markdown editor for writing documents with live preview, LaTeX math,
 
 Use **File > Open...** to open a `.md`, `.markdown`, or `.txt` file. Lumina remembers your last file and recent files from the File menu.
 
-The left pane is the source editor. The right pane is the live preview. Use the header icons to show or hide:
+The left pane is the source editor. The right pane is the live preview. Use the header icons or the **View** menu to show or hide:
 
+- Outline
 - Source
+- Files
+- Git
 - Terminal
-- Claude
+- Assistant (Claude, Cursor Agent, or Hermes)
 
 ## 2. Mathematical Notation
 

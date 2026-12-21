@@ -85,3 +85,16 @@ jobs:
           releaseName: Lumina ${{ env.TAG }}
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
+
+      # `just release` publishes without "latest", so nobody is pointed at a
+      # release before its macOS download exists. Builds can finish out of
+      # order: never move "latest" back to an older version.
+      - name: Mark as latest
+        if: runner.os == 'macOS' && github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          current=$(gh release view --json tagName --jq .tagName || true)
+          newest=$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -n 1)
+          if [ "$newest" = "$TAG" ]; then gh release edit "$TAG" --latest; fi
