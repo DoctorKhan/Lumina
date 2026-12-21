@@ -4,7 +4,7 @@
 #   just dev        run the app with hot reload
 #   just install    rebuild this checkout and install /Applications/Lumina.app (~20s incremental)
 #   just test       JS tests + version check
-#   just release    test, bump patch version, tag, push, publish GitHub release
+#   just release    test, commit everything (aicommit), bump patch version, tag, push, publish
 
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
@@ -31,7 +31,7 @@ test: _ensure-pnpm
 	pnpm test
 	just version-check
 
-# Test, bump version (patch|minor|major|x.y.z), commit, tag, push, publish.
+# Test, commit all changes, bump version (patch|minor|major|x.y.z), tag, push, publish.
 [group('Everyday')]
 release target='patch': test
 	node scripts/release.mjs {{target}}

@@ -20,9 +20,9 @@ export function run(command, args, options = {}) {
   });
 }
 
-export function ensureCommand(command, help) {
+export function ensureCommand(command, help, probe = "--version") {
   try {
-    run(command, ["--version"], { capture: true });
+    run(command, [probe], { capture: true });
   } catch {
     console.error(`Missing dependency: ${command}`);
     console.error(help);
@@ -147,7 +147,42 @@ export function updateVersions(version) {
   fs.writeFileSync(indexPath, updatedIndex);
 }
 
-/** Files a release edits; only these are staged, never unrelated work. */
+const SECRET_FILE = /(^|\/)(\.env(\..+)?|\.npmrc|\.netrc|id_(rsa|ed25519|ecdsa)|credentials(\.json)?|[^/]+\.(pem|key|p12|pfx|p8|mobileprovision))$/i;
+
+/** Paths in `git status --porcelain -z` output that look like secrets. */
+export function secretPaths(porcelain) {
+  return porcelain
+    .split("\0")
+    .filter((entry) => /^..\s/.test(entry) && !entry.slice(0, 2).includes("D"))
+    .map((entry) => entry.slice(3))
+    .filter((file) => SECRET_FILE.test(file));
+}
+
+/**
+ * Commits all outstanding work, new files included, with a message from
+ * aicommit. In a terminal aicommit shows the message and asks first; answering
+ * no stops the release.
+ */
+function commitPendingWork() {
+  // Listed explicitly: a global status.showUntrackedFiles=no hides new files.
+  const pending = run("git", ["status", "--porcelain", "-z", "--untracked-files=all"], {
+    capture: true,
+  });
+  if (!pending) return;
+
+  const secrets = secretPaths(pending);
+  if (secrets.length) {
+    throw new Error(
+      `These look like secrets, so nothing was committed. Ignore or remove them first:\n${secrets.join("\n")}`,
+    );
+  }
+  ensureCommand("aicommit", "Install aicommit, or commit your changes yourself.", "--help");
+  console.log("Committing outstanding changes before the release:");
+  run("git", ["status", "--short", "--untracked-files=all"]);
+  run("aicommit", ["-a"]);
+}
+
+/** Files the version bump edits. Other work is committed separately, before it. */
 export const RELEASE_FILES = [
   "package.json",
   "src-tauri/tauri.conf.json",
@@ -244,11 +279,6 @@ try {
     throw new Error("Detached HEAD is not supported for release.");
   }
 
-  const dirty = run("git", ["status", "--porcelain", "--untracked-files=no"], { capture: true }).trim();
-  if (dirty) {
-    throw new Error(`Commit or stash tracked changes before releasing:\n${dirty}`);
-  }
-
   const currentVersion = readJson("package.json").version;
   const nextVersion = resolveReleaseVersion(currentVersion, target);
   if (nextVersion === currentVersion) {
@@ -275,6 +305,8 @@ try {
       throw error;
     }
   }
+
+  commitPendingWork();
 
   console.log(`Releasing version ${nextVersion} from ${currentVersion} on branch ${branch}`);
 

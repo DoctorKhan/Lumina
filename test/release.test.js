@@ -7,7 +7,8 @@ import {
   RELEASE_FILES,
   releaseCommandPlan,
   releaseNotes,
-  resolveReleaseVersion
+  resolveReleaseVersion,
+  secretPaths
 } from "../scripts/release.mjs";
 
 test("resolveReleaseVersion bumps patch, minor, major, and exact versions", () => {
@@ -80,4 +81,9 @@ test("release notes mark Windows and Linux builds as experimental", () => {
   assert.match(notes, /macOS\*\* \(supported\)/);
   assert.match(notes, /Windows\*\* \(experimental\)/);
   assert.match(notes, /Linux\*\* \(experimental\)/);
+});
+
+test("release refuses to commit files that look like secrets", () => {
+  const status = " M src/main.js\0?? src/keyboardShortcuts.ts\0?? certs/dev.pem\0?? .env.local\0 D old.key\0";
+  assert.deepEqual(secretPaths(status), ["certs/dev.pem", ".env.local"]);
 });
