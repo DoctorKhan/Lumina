@@ -210,10 +210,10 @@ export class SourceEditor {
         return doc.lineAt(Math.max(0, Math.min(offset, doc.length))).number - 1;
     }
 
-    /** Scrolls so that `offset` sits in the middle of the view. */
-    centerOn(offset: number): void {
+    /** Scrolls so that `offset` sits in the middle, or near the top, of the view. */
+    reveal(offset: number, y: 'center' | 'start' = 'center'): void {
         const position = Math.max(0, Math.min(offset, this.view.state.doc.length));
-        this.view.dispatch({ effects: EditorView.scrollIntoView(position, { y: 'center' }) });
+        this.view.dispatch({ effects: EditorView.scrollIntoView(position, { y, yMargin: 24 }) });
         // Reading coordinates applies the pending scroll now, not next frame.
         this.view.coordsAtPos(position);
     }

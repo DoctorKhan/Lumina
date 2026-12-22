@@ -18,7 +18,10 @@
         import { installPreparedUpdate, PENDING_RETRY_MS, prepareUpdate, updateBadge } from './appUpdate.ts';
         import { createOwnWriteTracker } from './ownWrites.ts';
         import { SourceEditor } from './sourceEditor.ts';
-        import { blockLines, collectBlockElements, relexProse, renderBlocks } from './previewBlocks.ts';
+        import { blockLines, collectBlockElements, relexProse, renderBlocks, toSourceLines } from './previewBlocks.ts';
+        import { PreviewEditor } from './previewEdit.ts';
+        import { lexBlocks, styleDivBlocks } from './previewDivs.ts';
+        import { OutlinePane } from './outlinePane.ts';
         import { nextMatchIndex, previousMatchIndex, previewTargetForMatch } from './findMatches.ts';
         import { clearPreviewFind, highlightPreviewFind } from './previewFind.ts';
         import { paneToggleTitle, showKeyboardShortcuts } from './keyboardShortcuts.ts';
@@ -65,7 +68,7 @@ import {
             splitYamlFrontmatter
         } from './previewFrontmatter.js';
         import { sanitizePreviewHtml } from './previewSanitize.js';
-        import { resolvePreviewImages } from './previewImages.ts';
+        import { detachPreviewImages, resolvePreviewImages } from './previewImages.ts';
         import {
             lineNumberFromPreviewFragment,
             resolvePreviewDocumentLink
@@ -106,18 +109,9 @@ import {
             editorMetricsDebounceMsForSize,
             findRefreshDebounceMsForSize,
             isLargeDocument,
-            outlineRefreshDebounceMsForSize,
             DEFAULT_LINE_HEIGHT_PX,
             previewInputDebounceMsForSize
         } from './largeDocument.js';
-        import {
-            collectDocumentHeadings
-        } from './documentOutline.js';
-        import {
-            initialOutlineState,
-            outlinePaneReduce,
-            resolveOutlineViewportLine
-        } from './outlineViewport.js';
         import {
             initialScrollSync,
             previewLineForTop as previewLineForTopFromMap,
@@ -134,24 +128,6 @@ import {
             placeholder: 'Start typing your masterpiece...'
         });
         const preview = document.getElementById('preview');
-        const documentOutline = document.getElementById('document-outline');
-        const documentOutlineList = document.getElementById('document-outline-list');
-        const documentOutlineCount = document.getElementById('document-outline-count');
-        // Up/Down/Home/End move between outline entries (Enter/Space activate).
-        documentOutlineList?.addEventListener('keydown', (event) => {
-            const items = [...documentOutlineList.querySelectorAll('.document-outline-item')];
-            const index = items.indexOf(document.activeElement);
-            if (index < 0) return;
-            const target = {
-                ArrowDown: Math.min(items.length - 1, index + 1),
-                ArrowUp: Math.max(0, index - 1),
-                Home: 0,
-                End: items.length - 1
-            }[event.key];
-            if (target == null) return;
-            event.preventDefault();
-            items[target].focus();
-        });
         const toggleOutlineBtn = document.getElementById('toggle-outline-btn');
         const charCount = document.getElementById('char-count');
         const editorPerfPanel = document.getElementById('editor-perf-panel');
@@ -540,7 +516,6 @@ const maxRecentFilePaths = 10;
             refreshFindHighlights({ source: 'editor-input' });
             scheduleInputPreviewRender();
             scheduleDocumentPersistence();
-            scheduleDocumentOutlineRefresh({ rebuild: true });
             end();
         }
 
@@ -584,50 +559,49 @@ const maxRecentFilePaths = 10;
         /** Until then, scrolling is the editor settling on the jump target. */
         let editorJumpSettlesAt = 0;
         let previewInputIdleHandle = null;
+        /** After an edit made in the preview, its next render stays put. */
+        let keepPreviewScroll = false;
         let lastInputRenderedSource = null;
         const previewInputIdleTimeoutMs = 1000;
         let editorMetricsTimer = null;
-        let outlineRefreshTimer = null;
         let scrollSync = initialScrollSync();
         const outlineVisibleKey = 'lumina-outline-visible';
-        let outlineState = initialOutlineState({
-            visible: localStorage.getItem(outlineVisibleKey) === 'true'
-        });
+        const outlinePane = new OutlinePane(
+            {
+                pane: document.getElementById('document-outline'),
+                list: document.getElementById('document-outline-list'),
+                filter: document.getElementById('document-outline-filter'),
+                empty: document.getElementById('document-outline-empty'),
+                foldAll: document.getElementById('document-outline-fold-all'),
+                preview
+            },
+            {
+                showSource(heading, focus) {
+                    const line = previewLineForElement(heading);
+                    if (line == null) return;
+                    if (focus && !sourceCollapsed) editor.focus();
+                    showInSource(editorOffsetForLine(line + 1), 'start');
+                },
+                onChange: syncOutlineToggleButton
+            },
+            localStorage.getItem(outlineVisibleKey) === 'true'
+        );
 
-        function syncOutlineToggleButton(state = outlineState) {
+        function syncOutlineToggleButton() {
             if (!toggleOutlineBtn) return;
-            toggleOutlineBtn.disabled = !state.hasContent;
-            toggleOutlineBtn.setAttribute(
-                'aria-pressed',
-                String(state.shown)
-            );
-            toggleOutlineBtn.title = state.hasContent
-                ? paneToggleTitle('Outline', state.shown)
+            const { hasContent, shown } = outlinePane;
+            toggleOutlineBtn.disabled = !hasContent;
+            toggleOutlineBtn.setAttribute('aria-pressed', String(shown));
+            toggleOutlineBtn.title = hasContent
+                ? paneToggleTitle('Outline', shown)
                 : 'Outline (needs at least two headings)';
             scheduleCommandAvailability();
         }
 
-        function isOutlinePaneShown(state = outlineState) {
-            return state.shown;
-        }
-
-        function toggleOutlinePane(force) {
-            outlineState =
-                typeof force === 'boolean'
-                    ? outlinePaneReduce(outlineState, { type: 'SetVisible', visible: force })
-                    : outlinePaneReduce(outlineState, { type: 'Toggle' });
-            localStorage.setItem(outlineVisibleKey, String(outlineState.visible));
-            syncOutlineToggleButton();
+        function toggleOutlinePane() {
+            outlinePane.toggle();
+            localStorage.setItem(outlineVisibleKey, String(outlinePane.wanted));
             syncAppMenu();
-            if (!outlineState.visible) {
-                documentOutline?.classList.add('hidden');
-                return;
-            }
-            if (outlineState.headings.length) {
-                renderDocumentOutline(outlineState.headings);
-            } else {
-                scheduleDocumentOutlineRefresh({ rebuild: true });
-            }
         }
 
         toggleOutlineBtn?.addEventListener('click', () => toggleOutlinePane());
@@ -649,6 +623,7 @@ const maxRecentFilePaths = 10;
         let previewOpenIdleHandle = null;
 
         function schedulePreviewUpdate({ preferIdle = false } = {}) {
+            previewEditor.cancel();
             preview.innerHTML = '<p class="text-slate-500">Rendering preview...</p>';
             // The placeholder replaced the rendered DOM, so the incremental cache
             // no longer describes what's on screen.
@@ -770,125 +745,56 @@ const maxRecentFilePaths = 10;
             void openPreviewDocumentLink(event, link);
         });
 
-        function getOutlineViewportLine() {
-            const fromPreview = previewLineMap.length
-                ? previewLineForTop(preview.scrollTop)
-                : null;
-            return resolveOutlineViewportLine({
-                previewLineFromMap: fromPreview,
-                editorAnchorLine: getEditorAnchorLine()
-            });
-        }
-
-        function updateOutlineActiveItem() {
-            if (!outlineState.headings.length || !outlineState.shown) return;
-            const viewportLine = getOutlineViewportLine();
-            outlineState = outlinePaneReduce(outlineState, {
-                type: 'ViewportLineChanged',
-                viewportLine
-            });
-            const activeIndex = outlineState.activeIndex;
-            if (activeIndex < 0) return;
-            const items = documentOutlineList?.querySelectorAll('.document-outline-item');
-            if (!items?.length) return;
-            items.forEach((item, index) => {
-                const active = index === activeIndex;
-                item.classList.toggle('is-active', active);
-                if (active) item.setAttribute('aria-current', 'location');
-                else item.removeAttribute('aria-current');
-            });
-            items[activeIndex]?.scrollIntoView({ block: 'nearest' });
-        }
-
-        function renderDocumentOutline(headings = collectDocumentHeadings(editor.value)) {
-            const end = perf.startSpan('editor.outline.render', { chars: editor.value.length });
-            const viewportLine = getOutlineViewportLine();
-            outlineState = outlinePaneReduce(outlineState, {
-                type: 'HeadingsChanged',
-                headings,
-                viewportLine
-            });
-            const hasContent = outlineState.hasContent;
-            const shown = outlineState.shown;
-            syncOutlineToggleButton();
-            documentOutline?.classList.toggle('hidden', !shown);
-            if (!documentOutlineList) return;
-
-            if (!hasContent) {
-                documentOutlineList.replaceChildren();
-                end({ headings: 0, shown: false });
-                return;
-            }
-            if (!shown) {
-                end({ headings: headings.length, shown: false });
-                return;
-            }
-
-            const activeIndex = outlineState.activeIndex;
-            const fragment = document.createDocumentFragment();
-            // Indent relative to the shallowest heading, so a document whose
-            // top level is ## doesn't start everything one step in.
-            const topLevel = Math.min(...headings.map((heading) => heading.level));
-            if (documentOutlineCount) {
-                documentOutlineCount.textContent = String(headings.length);
-            }
-            headings.forEach((heading, index) => {
-                const item = document.createElement('button');
-                item.type = 'button';
-                item.className = 'document-outline-item';
-                if (index === activeIndex) {
-                    item.classList.add('is-active');
-                    item.setAttribute('aria-current', 'location');
+        /** Index of the rendered block at or before a preview node, or -1. */
+        function previewBlockIndexAt(target) {
+            for (let node = target; node && node !== preview; node = node.parentElement) {
+                // Raw HTML can render several elements; only its first is recorded.
+                for (let el = node; el; el = el.previousElementSibling) {
+                    const index = previewBlockElements.indexOf(el);
+                    if (index !== -1) return index;
+                    if (node.parentElement !== preview) break;
                 }
-                const depth = Math.min(5, heading.level - topLevel);
-                item.dataset.depth = String(depth);
-                item.style.setProperty('--outline-depth', String(depth));
-                item.textContent = heading.title;
-                item.title = heading.title;
-                item.addEventListener('click', () => {
-                    scrollEditorToOffset(heading.offset);
-                    outlineState = outlinePaneReduce(outlineState, {
-                        type: 'ViewportLineChanged',
-                        viewportLine: heading.line - 1
-                    });
-                    documentOutlineList
-                        ?.querySelectorAll('.document-outline-item')
-                        .forEach((el, itemIndex) => {
-                            const active = itemIndex === outlineState.activeIndex;
-                            el.classList.toggle('is-active', active);
-                            if (active) el.setAttribute('aria-current', 'location');
-                            else el.removeAttribute('aria-current');
-                        });
-                    documentOutlineList
-                        ?.querySelector('.document-outline-item.is-active')
-                        ?.scrollIntoView({ block: 'nearest' });
-                });
-                const li = document.createElement('li');
-                li.appendChild(item);
-                fragment.appendChild(li);
-            });
-            documentOutlineList.replaceChildren(fragment);
-
-            const activeItem = documentOutlineList.querySelector('.document-outline-item.is-active');
-            activeItem?.scrollIntoView({ block: 'nearest' });
-            end({ headings: headings.length, shown });
-        }
-
-        function scheduleDocumentOutlineRefresh({ rebuild = true } = {}) {
-            if (!rebuild && !isOutlinePaneShown()) return;
-            clearTimeout(outlineRefreshTimer);
-            const delay = rebuild ? outlineRefreshDebounceMsForSize(editor.value.length) : 0;
-            const run = () => {
-                outlineRefreshTimer = null;
-                if (rebuild) renderDocumentOutline();
-                else updateOutlineActiveItem();
-            };
-            if (delay === 0) {
-                run();
-                return;
             }
-            outlineRefreshTimer = setTimeout(run, delay);
+            return -1;
         }
+
+        /** 0-based source line of the block a preview node belongs to. */
+        function previewLineForElement(element) {
+            return previewBlockLines[previewBlockIndexAt(element)]?.start ?? null;
+        }
+
+        /** Moves the source to `offset`, leaving the preview where it is. */
+        function showInSource(offset, position = 'center') {
+            editor.setSelectionRange(offset, offset);
+            editor.reveal(offset, position);
+            editorJumpSettlesAt = performance.now() + 300;
+            editorScrollTopSyncedByJump = editor.scrollTop;
+        }
+
+        const previewEditor = new PreviewEditor(preview, {
+            text: () => editor.value,
+            blockAt(target) {
+                if (previewPipelineBusy || editor.value !== lastInputRenderedSource) return null;
+                const index = previewBlockIndexAt(target);
+                if (index === -1) return null;
+                return { element: previewBlockElements[index], lines: previewBlockLines[index] };
+            },
+            replace({ from, to }, text) {
+                keepPreviewScroll = true;
+                replaceEditorRange(from, to, text, from);
+                pushEditorHistory();
+            },
+            jumpToSource(offset) {
+                if (sourceCollapsed) toggleSource();
+                editor.focus();
+                showInSource(offset);
+            },
+            render() {
+                cancelScheduledInputPreviewRender();
+                return updatePreview();
+            },
+            notify: setUpdateStatus
+        });
 
         function scheduleEditorMetrics() {
             clearTimeout(editorMetricsTimer);
@@ -1147,12 +1053,12 @@ const maxRecentFilePaths = 10;
 
         function setEditorContent(content, label, fullPath = '') {
             editor.load(content);
+            outlinePane.reset();
             editorEditGeneration = 0;
             setFilenameLabel(label, fullPath);
             charCount.textContent = `${content.length.toLocaleString()} chars`;
             syncDocumentDirtyFromContent();
             schedulePreviewUpdate({ preferIdle: true });
-            scheduleDocumentOutlineRefresh();
         }
 
         function loadExampleGuide() {
@@ -1211,7 +1117,7 @@ function flushAppMenuSync(paths = readRecentFilePaths()) {
     invoke('sync_app_menu', {
         params: {
             paths,
-            outlineShown: outlineState.visible,
+            outlineShown: outlinePane.wanted,
             sourceShown: !sourceCollapsed,
             filesShown: filesVisible,
             gitShown: gitVisible,
@@ -1253,7 +1159,7 @@ function refreshUnavailableCommands() {
         hasPath: Boolean(currentFilePath),
         hasText: editor.value.length > 0,
         hasSelection: editor.selectionStart !== editor.selectionEnd,
-        hasHeadings: outlineState.hasContent,
+        hasHeadings: outlinePane.hasContent,
         canUndo: typingElsewhere || editor.canUndo,
         canRedo: typingElsewhere || editor.canRedo,
         canReopenLast: Boolean(lastPath) && lastPath !== currentFilePath,
@@ -1560,7 +1466,6 @@ function applyAssistantEdit(file) {
     editor.scrollTop = scrollTop;
     markDocumentPersisted(file.content);
     updateEditorMetrics();
-    scheduleDocumentOutlineRefresh();
     void updatePreview();
     showAssistantEditReview(file.content);
 }
@@ -1599,7 +1504,6 @@ async function applyAssistantBufferEdit(newContent, provider) {
         syncDocumentDirtyFromContent();
     }
     updateEditorMetrics();
-    scheduleDocumentOutlineRefresh();
     void updatePreview();
     showAssistantEditReview(newContent);
 }
@@ -1680,7 +1584,6 @@ async function revertAssistantEdit() {
     assistantBaseline = null;
     hideDocumentAlertBanner();
     updateEditorMetrics();
-    scheduleDocumentOutlineRefresh();
     void updatePreview();
     setUpdateStatus(`Reverted ${baseline.provider}'s edits.`);
 }
@@ -1816,6 +1719,7 @@ function scheduleDocumentPersistence() {
 }
 
 async function flushDocumentPersistence() {
+    previewEditor.finish();
     clearTimeout(autosaveTimer);
     clearTimeout(recoveryTimer);
     if (currentFilePath && isDocumentDirty()) {
@@ -1977,7 +1881,6 @@ async function refreshEditorFromDisk(file, { identical = false } = {}) {
         markDocumentPersisted(editor.value);
     }
     schedulePreviewUpdate();
-    scheduleDocumentOutlineRefresh();
     editor.focus();
 }
 
@@ -2227,8 +2130,12 @@ async function openRecentFile(recentIndex = null) {
             previewLayoutRefreshFrame = requestAnimationFrame(() => {
                 previewLayoutRefreshFrame = null;
                 rebuildPreviewLineMap();
+                outlinePane.layoutChanged();
             });
         }
+        // `load` doesn't bubble, so images are caught on the way down.
+        preview.addEventListener('load', schedulePreviewLayoutRefresh, true);
+        new ResizeObserver(schedulePreviewLayoutRefresh).observe(preview);
 
         async function renderMarkdownInto(element, markdownText) {
             const { metadata, body } = splitYamlFrontmatter(markdownText || "");
@@ -2236,15 +2143,16 @@ async function openRecentFile(recentIndex = null) {
                 normalizeMathBlocks(body)
             );
             const protectedValue = extractMathForMarkdown(normalizedValue);
-            const tokens = marked.lexer(protectedValue.markdown);
+            const tokens = lexBlocks(protectedValue.markdown);
             let html = restoreMathFromMarkdownHtml(renderBlocks(tokens), protectedValue.math);
             if (metadata) {
                 html = renderFrontmatterHtml(metadata) + html;
             }
             element.innerHTML = sanitizePreviewHtml(html);
             const elements = collectBlockElements(element, tokens.length);
+            styleDivBlocks(tokens, elements);
             if (element === preview || element.dataset.previewPatch) {
-                resolvePreviewImages(element, currentFilePath);
+                void resolvePreviewImages(element, currentFilePath);
             }
             await highlightCodeBlocksIn(element);
             await renderMermaidInPreview(
@@ -2305,10 +2213,10 @@ async function openRecentFile(recentIndex = null) {
             let oldTokens;
             let newTokens;
             try {
-                oldTokens = prevPreviewTokens ?? marked.lexer(prevPreviewNormalized);
+                oldTokens = prevPreviewTokens ?? lexBlocks(prevPreviewNormalized);
                 newTokens =
                     relexProse(oldTokens, prevPreviewNormalized, normalizedValue) ??
-                    marked.lexer(normalizedValue);
+                    lexBlocks(normalizedValue);
             } catch {
                 return false;
             }
@@ -2369,6 +2277,8 @@ async function openRecentFile(recentIndex = null) {
             lastInputRenderedSource = rawValue;
             updateEditorMetrics();
 
+            const { scrollTop } = preview;
+
             // Abort the moment the user resumes typing: an in-flight render's
             // heavy async work (full rebuild, KaTeX, highlighting) otherwise keeps
             // competing with the textarea for the main thread even though its output
@@ -2418,17 +2328,20 @@ async function openRecentFile(recentIndex = null) {
                 prevPreviewNormalized = normalizedValue;
                 prevPreviewFrontmatter = frontmatter;
                 previewBlockElements = rendered.elements;
-                previewBlockLines = blockLines(rendered.tokens, firstBodyLine, rendered.math);
+                previewBlockLines = toSourceLines(blockLines(rendered.tokens, 0, rendered.math), body, firstBodyLine);
             } else {
-                previewBlockLines = blockLines(prevPreviewTokens, firstBodyLine);
+                previewBlockLines = toSourceLines(blockLines(prevPreviewTokens), body, firstBodyLine);
+                styleDivBlocks(prevPreviewTokens, previewBlockElements);
             }
 
             applySmartOutlineStyles();
             rebuildPreviewLineMap();
             if (findBarVisible && findNeedle()) updateFindMatchStatus();
             else clearPreviewFind();
-            syncPreviewScrollToEditor();
-            updateOutlineActiveItem();
+            if (keepPreviewScroll) preview.scrollTop = scrollTop;
+            else syncPreviewScrollToEditor();
+            keepPreviewScroll = false;
+            outlinePane.update();
             end({
                 mode: handledIncrementally ? 'incremental' : 'full',
                 chars: rawValue.length
@@ -2460,7 +2373,7 @@ async function openRecentFile(recentIndex = null) {
                 map.push({ line: previewBlockLines[0]?.start ?? 1, top: rect.bottom - origin });
             }
             previewBlockElements.forEach((el, index) => {
-                if (!el?.isConnected) return;
+                if (!el?.isConnected || el.classList.contains('div-hidden')) return;
                 const { start, end } = previewBlockLines[index];
                 const rect = el.getBoundingClientRect();
                 map.push({ line: start, top: rect.top - origin });
@@ -2473,7 +2386,13 @@ async function openRecentFile(recentIndex = null) {
             // stays well-defined where blocks abut.
             let last = null;
             previewLineMap = map.filter((entry) => {
-                if (last && (entry.line <= last.line || entry.top < last.top)) return false;
+                if (last && (entry.line < last.line || entry.top < last.top)) return false;
+                // Blocks with no blank line between them: the line belongs to
+                // the block it starts, not to the bottom of the one before.
+                if (last && entry.line === last.line) {
+                    last.top = entry.top;
+                    return false;
+                }
                 last = entry;
                 return true;
             });
@@ -2516,6 +2435,8 @@ async function openRecentFile(recentIndex = null) {
         }
 
         async function updatePreview() {
+            // Rendering would discard the open edit; closing it renders instead.
+            if (previewEditor.editing) return;
             if (previewPipelineBusy) {
                 previewPipelinePending = true;
                 return;
@@ -2532,6 +2453,7 @@ async function openRecentFile(recentIndex = null) {
         }
 
         async function saveDocument() {
+            previewEditor.finish();
             clearTimeout(autosaveTimer);
             if (!currentFilePath) {
                 await saveDocumentAs();
@@ -2555,6 +2477,7 @@ async function openRecentFile(recentIndex = null) {
         }
 
         async function saveDocumentAs() {
+            previewEditor.finish();
             const defaultPath = currentFilePath || undefined;
             try {
                 const path = await saveDialog({
@@ -2619,6 +2542,16 @@ async function openRecentFile(recentIndex = null) {
                 replacements.has(url) ? `url("${replacements.get(url)}")` : full);
         }
 
+        /** Closes an open preview edit and waits until the preview is current. */
+        async function settlePreview() {
+            if (!previewEditor.finish()) {
+                throw new Error('finish or cancel the edit in the preview first');
+            }
+            cancelScheduledInputPreviewRender();
+            while (previewPipelineBusy) await new Promise((resolve) => setTimeout(resolve, 20));
+            if (editor.value !== lastInputRenderedSource) await updatePreview();
+        }
+
         async function buildExportHtml() {
             await flushPendingMermaid(preview);
             const css = await collectInlinedCss();
@@ -2643,7 +2576,7 @@ async function openRecentFile(recentIndex = null) {
 </style>
 </head>
 <body>
-${preview.outerHTML}
+${detachedPreview('file').outerHTML}
 </body>
 </html>`;
         }
@@ -2653,6 +2586,7 @@ ${preview.outerHTML}
         async function renderPdfTo(outPath) {
             setUpdateStatus('Exporting to PDF…');
             try {
+                await settlePreview();
                 const html = await buildExportHtml();
                 const saved = await invoke('export_pdf', { html, outPath });
                 setUpdateStatus(`Exported to ${saved}`);
@@ -2691,13 +2625,31 @@ ${preview.outerHTML}
             await renderPdfTo(chosen);
         }
 
+        /** A copy of the preview to use outside Lumina, without the blocks it hides. */
+        function detachedPreview(images) {
+            const copy = preview.cloneNode(true);
+            for (const hidden of copy.querySelectorAll('.div-hidden')) hidden.remove();
+            detachPreviewImages(copy, images);
+            return copy;
+        }
+
+        async function copyPreviewHtml() {
+            try {
+                await settlePreview();
+            } catch (error) {
+                setUpdateStatus(`Copy failed: ${error.message}`);
+                return;
+            }
+            await copyToClipboard();
+        }
+
         async function copyToClipboard(button = null) {
             await flushPendingMermaid(preview);
             try {
-                await navigator.clipboard.writeText(preview.innerHTML);
+                await navigator.clipboard.writeText(detachedPreview('source').innerHTML);
             } catch (_) {
                 const fallback = document.createElement('textarea');
-                fallback.value = preview.innerHTML;
+                fallback.value = detachedPreview('source').innerHTML;
                 document.body.appendChild(fallback);
                 fallback.select();
                 document.execCommand('copy');
@@ -3407,10 +3359,11 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                 return;
             }
 
-            const confirmed = alreadyConfirmed || window.confirm(
+            const confirmed = alreadyConfirmed || await confirmAction(
                 `Install Lumina ${latestReleaseTag} from GitHub?\n\n` +
                     'This downloads the prebuilt app from the GitHub release, usually in under a minute. ' +
-                    'If the release has no download, it rebuilds the app from source instead, which can take many minutes.'
+                    'If the release has no download, it rebuilds the app from source instead, which can take many minutes.',
+                'Install'
             );
             if (!confirmed) return;
 
@@ -3433,18 +3386,28 @@ async function checkForUpdate({ background = false, force = false } = {}) {
             }
         }
 
+        /**
+         * Asks before doing something. Never use `window.confirm`: Tauri replaces
+         * it with a function returning a promise, so a plain check always passes.
+         */
+        function confirmAction(message, okLabel) {
+            return askDialog(message, { title: 'Lumina', kind: 'warning', okLabel, cancelLabel: 'Cancel' });
+        }
+
         async function installCurrentCheckout() {
             if (!isMacOS) {
                 setUpdateStatus('Installing from a local build is only supported on macOS.');
                 return;
             }
+            await ensureSourceCheckoutInfo();
             if (!currentCheckoutInstallCommand) {
-                setUpdateStatus('Local checkout install is only available in development builds.');
+                setUpdateStatus('No Lumina source checkout was found to install from.');
                 return;
             }
 
-            const confirmed = window.confirm(
-                'Install the current local checkout into /Applications?\n\nUse this only for development and local testing, not normal user updates.'
+            const confirmed = await confirmAction(
+                'Build your local copy of Lumina and install it into /Applications?\n\nUse this only for development and local testing, not normal updates.',
+                'Install'
             );
             if (!confirmed) return;
 
@@ -4798,7 +4761,7 @@ async function replaceSelectionFromClipboard() {
                 const message = turningOn
                     ? `Restart Claude in the Lumina source directory?\n\n${luminaSourceDir}\n\nThis will end the current Claude session.`
                     : 'End the Lumina source Claude session and return to editing the open document?';
-                if (!window.confirm(message)) return;
+                if (!(await confirmAction(message, 'Continue'))) return;
                 try {
                     await invoke('claude_chat_stop');
                 } catch (_) {
@@ -4840,8 +4803,9 @@ async function replaceSelectionFromClipboard() {
             if (installProgressTracking) return;
             clearAutoRebuildTimer();
             if (!auto) {
-                const confirmed = window.confirm(
-                    `Rebuild Lumina from source and reinstall?\n\n${luminaSourceDir || ''}\n\nThe app will rebuild (may take several minutes) and relaunch.`
+                const confirmed = await confirmAction(
+                    `Rebuild Lumina from source and reinstall?\n\n${luminaSourceDir || ''}\n\nThe app will rebuild (may take several minutes) and relaunch.`,
+                    'Rebuild'
                 );
                 if (!confirmed) return;
             }
@@ -5673,6 +5637,8 @@ async function replaceSelectionFromClipboard() {
 
         function handleMenuCommand(command) {
             const id = normalizeMenuCommand(command);
+            // Undo and redo act inside an open preview edit; the rest need its text.
+            if (id !== 'lumina_undo' && id !== 'lumina_redo') previewEditor.finish();
             if (id.startsWith('lumina_open_recent_file:')) {
                 openRecentFile(Number(id.slice('lumina_open_recent_file:'.length)));
                 return;
@@ -5746,7 +5712,7 @@ async function replaceSelectionFromClipboard() {
                     else openFindBar({ seedFromSelection: false });
                     break;
                 case 'lumina_copy_html':
-                    copyToClipboard();
+                    void copyPreviewHtml();
                     break;
                 case 'lumina_check_updates':
                     void runUpdateCheckFromMenu();
@@ -6257,6 +6223,7 @@ document.addEventListener('click', (event) => {
         });
 
         editor.addEventListener('input', () => {
+            keepPreviewScroll = false;
             touchEditorInteraction();
             markEditorEdited();
             perf.record('editor.input', {
@@ -6267,7 +6234,6 @@ document.addEventListener('click', (event) => {
         });
 
         editor.addEventListener('select', () => {
-            scheduleDocumentOutlineRefresh({ rebuild: false });
             if (!findBarVisible || suppressFindSelectHandler) return;
             findMatchIndex = -1;
             scheduleFindRefresh();
@@ -6350,7 +6316,6 @@ document.addEventListener('click', (event) => {
             scheduleEditorMetrics();
             scheduleInputPreviewRender();
             scheduleDocumentPersistence();
-            scheduleDocumentOutlineRefresh({ rebuild: true });
         }
 
         function replaceEditorRange(start, end, text, selectionStart, selectionEnd = selectionStart) {
@@ -6384,7 +6349,6 @@ document.addEventListener('click', (event) => {
             scheduleEditorMetrics();
             scheduleInputPreviewRender();
             scheduleDocumentPersistence();
-            scheduleDocumentOutlineRefresh({ rebuild: true });
             endSpan({
                 clamped: safeStart !== start || safeEnd !== end,
                 nextChars: nextValue.length
@@ -6664,7 +6628,7 @@ document.addEventListener('click', (event) => {
         }
 
         function scrollEditorMatchIntoView(start) {
-            editor.centerOn(start);
+            editor.reveal(start);
             // Sync the preview to the exact source offset, and don't let this
             // scroll's own events re-sync it from the top line.
             syncPreviewScrollToEditor(start);
@@ -7168,7 +7132,7 @@ document.addEventListener('click', (event) => {
                 }
             } else if (event.shiftKey && event.key.toLowerCase() === 'c') {
                 event.preventDefault();
-                copyToClipboard();
+                void copyPreviewHtml();
             } else if (event.key === '`') {
                 event.preventDefault();
                 toggleTerminal();
@@ -7212,7 +7176,7 @@ document.addEventListener('click', (event) => {
                     ) {
                         syncPreviewScrollToEditor();
                     }
-                    updateOutlineActiveItem();
+                    outlinePane.track();
                 });
             },
             { passive: true }
@@ -7225,7 +7189,7 @@ document.addEventListener('click', (event) => {
                 if (previewScrollFrame != null) return;
                 previewScrollFrame = requestAnimationFrame(() => {
                     previewScrollFrame = null;
-                    updateOutlineActiveItem();
+                    outlinePane.track();
                 });
             },
             { passive: true }
@@ -7334,8 +7298,9 @@ document.addEventListener('click', (event) => {
             await flushDocumentPersistence();
             if (!isDocumentDirty()) return true;
             const name = currentFilePath ? basename(currentFilePath) : 'this untitled document';
-            const discard = window.confirm(
-                `Close without saving ${name}? Your changes will be lost.`
+            const discard = await confirmAction(
+                `Close without saving ${name}? Your changes will be lost.`,
+                'Close Without Saving'
             );
             if (discard) await deleteRecoveryForCurrentFile();
             return discard;

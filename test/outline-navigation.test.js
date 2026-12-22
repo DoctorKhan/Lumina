@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict';
-import { describe, test } from 'node:test';
 import fs from 'node:fs';
+import { test } from 'node:test';
 
-/**
- * Outline → editor/preview navigation. The preview always holds the whole
- * document, so a jump scrolls the editor and syncs the preview immediately,
- * with no re-render or anchor locking in between.
- */
-describe('outline navigation regressions', () => {
-    test('outline jump scrolls the editor and syncs the preview directly', () => {
-        const main = fs.readFileSync('src/main.js', 'utf8');
-        const jump = main.match(/function scrollEditorToOffset\(offset\) \{([\s\S]*?)\n        \}/);
-        assert.ok(jump, 'scrollEditorToOffset must exist');
-        assert.match(jump[1], /scrollEditorMatchIntoView\(offset, offset\)/);
-        assert.doesNotMatch(jump[1], /updatePreview\(/);
-        assert.doesNotMatch(main, /previewScrollAnchorLocked/);
-    });
+const main = fs.readFileSync('src/main.js', 'utf8');
+
+test('the outline is rebuilt from what the preview rendered, and re-aligned when layout shifts', () => {
+    const render = main.match(/async function executePreviewRender\(\) \{([\s\S]*?)\n        \}/);
+    assert.match(render[1], /outlinePane\.update\(\)/);
+    const refresh = main.match(/function schedulePreviewLayoutRefresh\(\) \{([\s\S]*?)\n        \}/);
+    assert.match(refresh[1], /outlinePane\.layoutChanged\(\)/);
+});
+
+test('jumping to a section never re-renders the preview', () => {
+    for (const name of ['showInSource', 'scrollEditorToOffset']) {
+        const jump = main.match(new RegExp(`function ${name}\\([^)]*\\) \\{([\\s\\S]*?)\\n        \\}`));
+        assert.ok(jump, name);
+        assert.doesNotMatch(jump[1], /updatePreview\(|scheduleInputPreviewRender/);
+    }
 });

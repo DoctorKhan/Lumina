@@ -6,6 +6,9 @@
 // comment) or to several elements.
 
 import { marked, type Token } from 'marked';
+import { escapeHtml } from './htmlEscape.js';
+import { isDivFence, lexBlocks } from './previewDivs.ts';
+import { normalizeMathBlocks } from './previewMath.js';
 import { replacedSpan } from './textDiff.ts';
 
 const BLOCK_ATTRIBUTE = 'data-lumina-block';
@@ -17,11 +20,15 @@ export interface BlockLines {
     end: number;
 }
 
+function renderBlock(token: Token): string {
+    if (!isDivFence(token)) return marked.parser([token]);
+    return token.label ? `<p class="div-label">${escapeHtml(token.label)}</p>\n` : '';
+}
+
 export function renderBlocks(tokens: readonly Token[]): string {
     return tokens
         .map((token, index) =>
-            marked
-                .parser([token])
+            renderBlock(token)
                 .replace(/^\s*<[a-z][a-z0-9]*(?=[\s/>])/i, (tag) => `${tag} ${BLOCK_ATTRIBUTE}="${index}"`)
         )
         .join('');
@@ -61,6 +68,42 @@ export function blockLines(
         const start = line + countNewlines(source.slice(0, source.length - content.length));
         line += countNewlines(source);
         return { start, end: content ? start + countNewlines(content.trimEnd()) + 1 : start };
+    });
+}
+
+/**
+ * Turns block lines of the text the preview renders into lines of the document.
+ * They differ because the preview expands each `\[x\]` to three lines, which
+ * would put everything after a formula two more lines out. `body` is the
+ * document without its frontmatter, starting on line `firstLine`.
+ */
+export function toSourceLines(blocks: readonly BlockLines[], body: string, firstLine = 0): BlockLines[] {
+    // Line for line the same as the body; only the next step adds lines.
+    const text: string = body.includes('\\[') ? normalizeMathBlocks(body) : '';
+    let line = 0;
+    let scanned = 0;
+    const formulas = [...text.matchAll(/\\\[\s*([\s\S]*?)\s*\\\]/g)].map((match) => {
+        line += countNewlines(text.slice(scanned, match.index));
+        scanned = match.index;
+        return { first: line, last: line + countNewlines(match[0]), rendered: countNewlines(match[1].trim()) + 2 };
+    });
+
+    // Blocks come in order, so the formulas before each one only grow.
+    let next = 0;
+    let added = 0;
+    const lineOf = (rendered: number, edge: 'first' | 'last'): number => {
+        for (; next < formulas.length; next += 1) {
+            const { first, last, rendered: height } = formulas[next];
+            if (rendered < first + added) break;
+            if (rendered <= first + added + height) return edge === 'first' ? first : last;
+            added += height - (last - first);
+        }
+        return rendered - added;
+    };
+    return blocks.map(({ start, end }) => {
+        const first = lineOf(start, 'first');
+        const last = end > start ? lineOf(end - 1, 'last') + 1 : first;
+        return { start: firstLine + first, end: firstLine + last };
     });
 }
 
@@ -116,7 +159,7 @@ export function relexProse(tokens: readonly Token[], before: string, after: stri
     if (!tokens.slice(first, last).every(isProse)) return null;
     const from = starts[first];
     const to = last < tokens.length ? starts[last] : before.length;
-    const relexed = marked.lexer(after.slice(from, to + after.length - before.length));
+    const relexed = lexBlocks(after.slice(from, to + after.length - before.length));
     if (!relexed.every(isProse)) return null;
     // The edit must leave the blank lines at both edges alone.
     if (first > 0 && relexed[0]?.raw !== tokens[first].raw) return null;

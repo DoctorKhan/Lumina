@@ -144,10 +144,17 @@
                 <div class="preview-body flex flex-1 min-h-0 min-w-0">
                     <nav id="document-outline" class="document-outline hidden" aria-label="Document outline">
                         <div class="document-outline-header">
-                            <span class="document-outline-heading">Contents</span>
-                            <span id="document-outline-count" class="document-outline-count"></span>
+                            <span id="document-outline-heading" class="document-outline-heading">Contents</span>
+                            <button type="button" id="document-outline-fold-all" class="document-outline-fold-all" hidden>
+                                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path class="fold-icon" d="M4.5 2.5 8 6l3.5-3.5M4.5 13.5 8 10l3.5 3.5" />
+                                    <path class="unfold-icon" d="M4.5 6 8 2.5 11.5 6M4.5 10 8 13.5 11.5 10" />
+                                </svg>
+                            </button>
+                            <input type="search" id="document-outline-filter" class="document-outline-filter" placeholder="Find a section" aria-label="Find a section" spellcheck="false" autocomplete="off" hidden>
                         </div>
-                        <ul id="document-outline-list" class="document-outline-list"></ul>
+                        <ul id="document-outline-list" class="document-outline-list" role="tree" aria-labelledby="document-outline-heading"></ul>
+                        <p id="document-outline-empty" class="document-outline-empty" role="status" hidden>No matching sections</p>
                     </nav>
                     <div id="preview" class="flex-1 p-8 overflow-y-auto prose max-w-none min-w-0"></div>
                 </div>

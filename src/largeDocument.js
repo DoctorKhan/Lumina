@@ -7,8 +7,6 @@ export const PREVIEW_INPUT_DEBOUNCE_MS_LARGE = 1800;
 export const EDITOR_METRICS_DEBOUNCE_MS = 200;
 export const EDITOR_METRICS_DEBOUNCE_MS_LARGE = 400;
 export const EDITOR_DIRTY_UI_DEBOUNCE_MS_LARGE = 200;
-export const OUTLINE_REFRESH_DEBOUNCE_MS = 250;
-export const OUTLINE_REFRESH_DEBOUNCE_MS_LARGE = 800;
 /** Find status/highlight refresh while typing in the find field. */
 export const FIND_REFRESH_DEBOUNCE_MS = 80;
 export const FIND_REFRESH_DEBOUNCE_MS_LARGE = 280;
@@ -61,12 +59,6 @@ export function previewInputDebounceMsForSize(charCount) {
 
 export function editorDirtyUiDebounceMsForSize(charCount) {
     return isLargeDocument(charCount) ? EDITOR_DIRTY_UI_DEBOUNCE_MS_LARGE : 0;
-}
-
-export function outlineRefreshDebounceMsForSize(charCount) {
-    return isLargeDocument(charCount)
-        ? OUTLINE_REFRESH_DEBOUNCE_MS_LARGE
-        : OUTLINE_REFRESH_DEBOUNCE_MS;
 }
 
 export function findRefreshDebounceMsForSize(charCount) {

@@ -307,21 +307,16 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   assert.match(css, /preview-find-match/);
   assert.match(main, /function toggleFindOption/);
   assert.match(main, /find-opt-case/);
-  assert.match(main, /from '\.\/documentOutline\.js'/);
+  assert.match(main, /from '\.\/outlinePane\.ts'/);
   assert.match(main, /documentDirtyFlag/);
   assert.match(main, /editorEditGeneration/);
   assert.match(main, /function markEditorEdited/);
-  assert.match(main, /function updateOutlineActiveItem/);
-  assert.match(main, /function getOutlineViewportLine/);
   assert.match(main, /function previewLineForTop/);
   assert.match(html, /id="toggle-outline-btn"/);
   assert.match(main, /from '\.\/editorPerf\.js'/);
   assert.match(main, /function setEditorPerfEnabled/);
   assert.match(html, /id="editor-perf-panel"/);
   assert.match(main, /editor\.find\.select_skipped/);
-  assert.match(main, /outlinePaneReduce/);
-  assert.match(main, /initialOutlineState/);
-  assert.match(main, /from '\.\/outlineViewport\.js'/);
   assert.match(main, /from '\.\/scrollSync\.js'/);
   assert.match(main, /from '\.\/largeDocument\.js'/);
   // The preview always renders the whole document (no windowing, spacers,
@@ -335,12 +330,6 @@ test("editor find and replace is wired with hotkeys and Edit menu items", () => 
   assert.match(main, /lazyRoot: preview, onRendered: schedulePreviewLayoutRefresh/);
   assert.match(main, /async function buildExportHtml\(\) \{\s*await flushPendingMermaid\(preview\);/);
   assert.match(main, /async function copyToClipboard\(button = null\) \{\s*await flushPendingMermaid\(preview\);/);
-  const outlineClickHandler = main.match(
-    /scrollEditorToOffset\(heading\.offset\);\s*([\s\S]*?)\}\);/
-  );
-  assert.ok(outlineClickHandler, 'outline click handler must exist');
-  assert.doesNotMatch(outlineClickHandler[1], /scheduleInputPreviewRender/);
-  assert.doesNotMatch(outlineClickHandler[1], /renderDocumentOutline\(headings\)/);
   // Scroll rAF paths must not start the heavy markdown pipeline mid-scroll.
   assert.doesNotMatch(main, /function scheduleWindowedPreviewRefresh/);
   const editorScrollHandler = main.match(
@@ -504,4 +493,13 @@ test("each document is a native window: tabs, per-window state, scoped events", 
   assert.match(rust, /"New Window", Some\("CmdOrCtrl\+N"\)/);
   assert.match(rust, /close_window_with_text\("Close Tab"\)/);
   assert.match(rust, /set_as_windows_menu_for_nsapp/);
+});
+
+test("confirmations wait for an answer", () => {
+  const main = fs.readFileSync("src/main.js", "utf8");
+  // Tauri's window.confirm returns a promise, which always counts as yes.
+  assert.doesNotMatch(main, /window\.confirm\(/);
+  assert.doesNotMatch(main, /(?<!await |function )confirmAction\(/);
+  const install = main.match(/async function installCurrentCheckout\(\) \{([\s\S]*?)\n        \}/);
+  assert.match(install[1], /await ensureSourceCheckoutInfo\(\);\s*if \(!currentCheckoutInstallCommand\)/);
 });

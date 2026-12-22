@@ -167,6 +167,22 @@ pub fn validate_read_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Images the preview may show: a real image file outside sensitive paths.
+pub fn validate_image_path(path: &Path) -> Result<(), String> {
+    const EXTENSIONS: [&str; 9] = [
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "tiff",
+    ];
+    let is_image = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()));
+    if is_sensitive_path(path) || !path.is_file() || !is_image {
+        audit_ipc("image-path", &path.display().to_string(), false);
+        return Err("This image can't be shown.".to_string());
+    }
+    Ok(())
+}
+
 /// Write targets must use supported extensions and must not hit sensitive paths.
 pub fn validate_write_path(path: &Path) -> Result<(), String> {
     validate_path_input(&path.to_string_lossy())?;
@@ -390,6 +406,20 @@ mod tests {
         clear_audit_for_test();
         let path = PathBuf::from("/tmp/evil.html");
         assert!(validate_read_path(&path).is_err());
+    }
+
+    #[test]
+    fn preview_images_are_image_files_outside_sensitive_paths() {
+        let dir = std::env::temp_dir().join(format!("lumina-image-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".ssh")).unwrap();
+        for name in ["a.svg", "b.PNG", "notes.md", ".ssh/key.png"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let dir = dir.canonicalize().unwrap();
+        let ok = |name: &str| validate_image_path(&dir.join(name)).is_ok();
+        assert!(ok("a.svg") && ok("b.PNG"));
+        assert!(!ok("notes.md") && !ok(".ssh/key.png") && !ok("missing.png"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

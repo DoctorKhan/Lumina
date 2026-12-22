@@ -10,13 +10,16 @@
 // or many top-level nodes — breaks the token<->child 1:1 mapping that the
 // incremental patch relies on, so its presence forces a full rebuild.
 export const SINGLE_ELEMENT_TOKEN_TYPES = new Set([
-    'paragraph', 'heading', 'blockquote', 'list', 'code', 'table', 'hr'
+    'paragraph', 'heading', 'blockquote', 'list', 'code', 'table', 'hr',
+    // Labelled only; see rendersNothing.
+    'div-fence'
 ]);
 
 /** Blank lines and HTML comments render to no element. */
 function rendersNothing(token) {
     return (
         token.type === 'space' ||
+        (token.type === 'div-fence' && !token.label) ||
         (token.type === 'html' && /^\s*<!--(?:(?!-->)[\s\S])*-->\s*$/.test(token.raw))
     );
 }

@@ -48,6 +48,28 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-12-21: Confirmations use `confirmAction`. `window.confirm` returns a promise
+  under Tauri, so every "are you sure" used to pass, including closing an unsaved
+  untitled document. Install from Local Build now finds the checkout by itself.
+
+- 2026-12-21: Pandoc fenced divs (`src/previewDivs.ts`): `:::` lines are tokens
+  of their own, `.audio-only` is hidden, `.center` centers, callouts get a label.
+  Lex documents with `lexBlocks`, not `marked.lexer`. Local images now really
+  load: the asset protocol is on with an empty scope, and `allow_preview_images`
+  admits only the image files a document uses.
+
+- 2026-12-21: Contents pane rebuilt (`src/outlinePane.ts` for the DOM,
+  `src/documentOutline.ts` for the tree). It lists the headings the preview
+  rendered and jumps to those elements, holding them in place while diagrams and
+  images load. `toSourceLines` corrects block lines after `\[…\]` formulas, which
+  also fixes scroll sync and find. 20+ headings: chapters fold and follow reading.
+
+- 2026-12-21: Editing in the preview (`src/previewEdit.ts`). Double-click edits a
+  paragraph's or heading's Markdown in place; other blocks jump to the source.
+  Edits are source text written through `replaceEditorRange`, never HTML turned
+  back into Markdown. The preview doesn't render while an edit is open, and an
+  edit whose text changed elsewhere is refused, not merged. Lists could come next.
+
 - 2026-12-21: Commands that can do nothing are grayed out: rules in
   `src/commandAvailability.ts`, applied to the native menu by `apply_unavailable`.
   Toolbar panes follow the View menu's order and names, and the assistant button

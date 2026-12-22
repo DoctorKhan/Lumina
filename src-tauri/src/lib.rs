@@ -7,7 +7,7 @@ use security::{
     audit_ipc, extract_pasted_image_paths, is_supported_document_path, validate_agent_message,
     validate_claude_permission_mode, validate_cursor_agent_mode, validate_external_url,
     validate_model_name, validate_pasted_image_attachment_path, validate_path_input,
-    validate_read_path, validate_write_path,
+    validate_image_path, validate_read_path, validate_write_path,
 };
 use notify_debouncer_full::{
     new_debouncer,
@@ -1894,6 +1894,22 @@ fn list_directory(
     })
 }
 
+/// Lets the preview load these image files, and nothing else, through the asset
+/// protocol, whose scope starts out empty. Returns the ones it may load.
+#[tauri::command]
+fn allow_preview_images(app: AppHandle, paths: Vec<String>) -> Vec<String> {
+    let scope = app.asset_protocol_scope();
+    paths
+        .into_iter()
+        .filter(|path| {
+            // Links are resolved first, so `photo.png` can't stand in for a private file.
+            validate_path_input(path).is_ok()
+                && fs::canonicalize(path).is_ok_and(|real| validate_image_path(&real).is_ok())
+                && scope.allow_file(path).is_ok()
+        })
+        .collect()
+}
+
 #[tauri::command(async)]
 fn open_file_path(window: WebviewWindow,
     state: State<'_, TerminalState>, path: String) -> Result<OpenedFile, String> {
@@ -3359,6 +3375,7 @@ pub fn run() {
             complete_file_path,
             list_directory,
             open_file_path,
+            allow_preview_images,
             save_file_path,
             write_document,
             write_recovery_snapshot,

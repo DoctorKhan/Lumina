@@ -10,7 +10,8 @@ task shortcuts used to build and ship Lumina.
 
 ## What It Does
 
-- Edits Markdown with a live rendered preview.
+- Edits Markdown with a live rendered preview. Double-click a paragraph or heading
+  in the preview to edit it there.
 - Renders LaTeX with KaTeX, syntax-highlighted code blocks, and Mermaid diagrams.
 - Opens `.md`, `.markdown`, and `.txt` files, remembers recent files, and can save
   edited Markdown back to disk.

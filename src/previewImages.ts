@@ -1,4 +1,4 @@
-import { convertFileSrc } from '@tauri-apps/api/core';
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 
 function resolveLocalImagePath(src: string, documentPath: string): string | null {
     const value = src.trim();
@@ -25,17 +25,40 @@ function resolveLocalImagePath(src: string, documentPath: string): string | null
     return `/${parts.join('/')}`;
 }
 
-export function resolvePreviewImageSrc(src: string, documentPath: string): string | null {
-    const path = resolveLocalImagePath(src, documentPath);
-    return path ? convertFileSrc(path) : null;
+/** Shows local images, once the backend has allowed the preview to read them. */
+export async function resolvePreviewImages(root: ParentNode, documentPath: string | null): Promise<void> {
+    if (!documentPath) return;
+    const images = new Map<HTMLImageElement, string>();
+    for (const image of root.querySelectorAll<HTMLImageElement>('img[src]')) {
+        const path = resolveLocalImagePath(image.getAttribute('src') ?? '', documentPath);
+        if (path) images.set(image, path);
+    }
+    if (!images.size) return;
+    const allowed = new Set(
+        await invoke<string[]>('allow_preview_images', { paths: [...new Set(images.values())] })
+    );
+    for (const [image, path] of images) {
+        if (!allowed.has(path)) continue;
+        image.dataset.source = image.getAttribute('src') ?? '';
+        image.dataset.file = path;
+        image.src = convertFileSrc(path);
+    }
 }
 
-export function resolvePreviewImages(root: ParentNode, documentPath: string | null): void {
-    if (!documentPath) return;
-    for (const image of root.querySelectorAll('img[src]')) {
-        const src = image.getAttribute('src');
-        if (!src) continue;
-        const resolved = resolvePreviewImageSrc(src, documentPath);
-        if (resolved) image.setAttribute('src', resolved);
+export function fileUrl(path: string): string {
+    return `file://${path.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+/**
+ * Only Lumina can open the addresses its preview loads images from. HTML that
+ * leaves the app gets the document's own paths, or `file:` URLs where it is
+ * read from another folder.
+ */
+export function detachPreviewImages(root: ParentNode, use: 'source' | 'file'): void {
+    for (const image of root.querySelectorAll<HTMLImageElement>('img[data-file]')) {
+        const { source = '', file = '' } = image.dataset;
+        image.setAttribute('src', use === 'file' ? fileUrl(file) : source);
+        delete image.dataset.source;
+        delete image.dataset.file;
     }
 }

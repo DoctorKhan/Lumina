@@ -6,15 +6,12 @@ import {
     editorMetricsDebounceMsForSize,
     findRefreshDebounceMsForSize,
     isLargeDocument,
-    outlineRefreshDebounceMsForSize,
     previewInputDebounceMsForSize,
     EDITOR_METRICS_DEBOUNCE_MS,
     EDITOR_METRICS_DEBOUNCE_MS_LARGE,
     FIND_REFRESH_DEBOUNCE_MS,
     FIND_REFRESH_DEBOUNCE_MS_LARGE,
-    LARGE_DOCUMENT_CHAR_THRESHOLD,
-    OUTLINE_REFRESH_DEBOUNCE_MS,
-    OUTLINE_REFRESH_DEBOUNCE_MS_LARGE
+    LARGE_DOCUMENT_CHAR_THRESHOLD
 } from '../src/largeDocument.js';
 
 describe('largeDocument', () => {
@@ -42,14 +39,6 @@ describe('largeDocument', () => {
         assert.equal(countWords('one'), 1);
         assert.equal(countWords('one two  three'), 3);
         assert.equal(countWords('alpha\nbeta\tgamma'), 3);
-    });
-
-    test('outline refresh debounce scales for large documents', () => {
-        assert.equal(outlineRefreshDebounceMsForSize(1000), OUTLINE_REFRESH_DEBOUNCE_MS);
-        assert.equal(
-            outlineRefreshDebounceMsForSize(LARGE_DOCUMENT_CHAR_THRESHOLD),
-            OUTLINE_REFRESH_DEBOUNCE_MS_LARGE
-        );
     });
 
     test('find refresh debounce scales for large documents', () => {
