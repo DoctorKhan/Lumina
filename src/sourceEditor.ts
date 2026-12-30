@@ -204,6 +204,22 @@ export class SourceEditor {
         return line + Math.max(0, Math.min(fraction, 1));
     }
 
+    /** Puts a 0-based, possibly fractional, line at the top of the view. */
+    scrollToLine(line: number): void {
+        if (line <= 0) {
+            this.view.scrollDOM.scrollTop = 0;
+            return;
+        }
+        const { doc } = this.view.state;
+        const whole = Math.min(Math.floor(line), doc.lines - 1);
+        const { from } = doc.line(whole + 1);
+        this.view.dispatch({ effects: EditorView.scrollIntoView(from, { y: 'start', yMargin: 0 }) });
+        // Reading coordinates applies the pending scroll now, not next frame.
+        this.view.coordsAtPos(from);
+        const within = Math.min(line - whole, 1) * this.view.lineBlockAt(from).height;
+        if (within > 0) this.view.scrollDOM.scrollTop += within;
+    }
+
     /** 0-based source line containing `offset`. */
     lineAt(offset: number): number {
         const { doc } = this.view.state;

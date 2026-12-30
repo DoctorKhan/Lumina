@@ -31,6 +31,15 @@ test('blocks inside a div keep their own source lines', () => {
     }
 });
 
+test('audio and print markers written as comments never show', () => {
+    const doc = '| a |\n| - |\n| b |\n\n<!-- audio:\nSpoken.\n\nSpoken *again*.\n-->\n\n<!-- print -->\nPrinted.\n<!-- /print -->\n\nAfter.';
+    const tokens = lexBlocks(doc);
+    assert.equal(tokens.map(({ raw }) => raw).join(''), doc);
+    const shown = renderBlocks(tokens).replace(/<!--[\s\S]*?-->/g, '');
+    assert.ok(!/Spoken|audio:|--&gt;/.test(shown));
+    for (const text of ['<td>b</td>', 'Printed.', 'After.']) assert.ok(shown.includes(text), text);
+});
+
 test('audio-only blocks are hidden, print-only ones are not', () => {
     const tokens = lexBlocks(DOC);
     const styles = blockStyles(tokens);

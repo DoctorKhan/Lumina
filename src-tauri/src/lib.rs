@@ -1,7 +1,10 @@
 mod app_update;
+mod assistant_attachments;
+mod codex_chat;
 mod document_windows;
 mod editor_mcp;
 mod security;
+mod restart;
 
 use security::{
     audit_ipc, extract_pasted_image_paths, is_supported_document_path, validate_agent_message,
@@ -58,6 +61,7 @@ const MENU_FIND_REPLACE: &str = "lumina_find_replace";
 const MENU_FIND_NEXT: &str = "lumina_find_next";
 const MENU_FIND_PREVIOUS: &str = "lumina_find_previous";
 const MENU_COPY_HTML: &str = "lumina_copy_html";
+const MENU_RESTART: &str = "lumina_restart";
 const MENU_CHECK_UPDATES: &str = "lumina_check_updates";
 const MENU_INSTALL_CHECKOUT: &str = "lumina_install_checkout";
 const MENU_TOGGLE_SOURCE: &str = "lumina_toggle_source";
@@ -113,6 +117,7 @@ struct WindowSession {
     tabs: Mutex<HashMap<String, PtySession>>,
     claude_chat: ClaudeChat,
     cursor_agent: CursorAgentChat,
+    codex: codex_chat::Chat,
     cwd: Mutex<Option<PathBuf>>,
 }
 
@@ -301,13 +306,6 @@ impl Default for AppMenuParams {
 }
 
 #[derive(Serialize)]
-struct CheckoutInstallInfo {
-    available: bool,
-    command: Option<String>,
-    label: String,
-}
-
-#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SourceDirInfo {
     available: bool,
@@ -448,7 +446,8 @@ fn build_app_menu<R: Runtime, M: Manager<R>>(
                 ..Default::default()
             }))
             .separator()
-            .item(&item(MENU_CHECK_UPDATES, "Check for Updates…", None)?);
+            .item(&item(MENU_CHECK_UPDATES, "Check for Updates…", None)?)
+            .item(&item(MENU_RESTART, "Restart Lumina…", None)?);
         // Only useful with a source checkout to build from.
         if cfg!(target_os = "macos") && find_lumina_source_dir().is_some() {
             menu = menu.item(&item(
@@ -574,6 +573,7 @@ fn build_app_menu<R: Runtime, M: Manager<R>>(
     for (provider, name) in [
         ("claude", "Claude"),
         ("agent", "Cursor Agent"),
+        ("codex", "OpenAI Codex"),
         ("hermes", "Hermes"),
     ] {
         assistant_menu = assistant_menu.item(&check(
@@ -655,6 +655,7 @@ fn is_lumina_menu_id(id: &str) -> bool {
                 | MENU_FIND_NEXT
                 | MENU_FIND_PREVIOUS
                 | MENU_COPY_HTML
+                | MENU_RESTART
                 | MENU_CHECK_UPDATES
                 | MENU_INSTALL_CHECKOUT
                 | MENU_TOGGLE_SOURCE
@@ -671,10 +672,6 @@ fn is_lumina_menu_id(id: &str) -> bool {
                 | MENU_KEYBOARD_SHORTCUTS
                 | MENU_OPEN_GITHUB
         )
-}
-
-fn shell_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Reads the working directory of a live process straight from the OS. This is
@@ -1224,14 +1221,6 @@ directly on disk and keep it valid Markdown. {}",
             info.file_path, EDITOR_CONTEXT_SYSTEM_NOTE
         ));
     }
-    // Pasted images are saved under `~/.lumina/image-cache/` (see
-    // `claude_save_pasted_image`), which lives outside the project `cwd`. Grant
-    // read access to that dir so Claude can open pasted-image paths without a
-    // permission prompt.
-    if let Some(home) = env::var_os("HOME").map(PathBuf::from) {
-        let image_cache = home.join(".lumina").join("image-cache");
-        command.arg("--add-dir").arg(&image_cache);
-    }
     // Grant read access to the open document's directory and tell Claude what
     // "this file" means, for the Develop-Lumina case where it sits outside cwd.
     if let Some(doc) = open_doc.as_ref() {
@@ -1413,7 +1402,8 @@ fn terminal_kill_all(window: WebviewWindow,
 /// Sends one user turn to the running Claude chat as a `stream-json` line.
 #[tauri::command]
 fn claude_chat_send(window: WebviewWindow,
-    state: State<'_, TerminalState>, text: String) -> Result<(), String> {
+    state: State<'_, TerminalState>, text: String, images: Option<Vec<String>>) -> Result<(), String> {
+    let content = assistant_attachments::claude_content(text, images.unwrap_or_default())?;
     let state = state.session(window.label());
     let mut guard = state
         .claude_chat
@@ -1425,7 +1415,7 @@ fn claude_chat_send(window: WebviewWindow,
         .ok_or_else(|| "Claude chat is not running.".to_string())?;
     let message = serde_json::json!({
         "type": "user",
-        "message": { "role": "user", "content": text }
+        "message": { "role": "user", "content": content }
     })
     .to_string();
     stdin
@@ -1569,6 +1559,7 @@ fn cursor_agent_send(
     mode: Option<String>,
     force: Option<bool>,
     provider: Option<String>,
+    images: Option<Vec<String>>,
     cwd: Option<String>,
 ) -> Result<(), String> {
     let state = state.session(window.label());
@@ -1580,7 +1571,12 @@ fn cursor_agent_send(
 
     kill_cursor_agent_turn(&state);
 
-    let cwd = cursor_agent_cwd(&state, file_path, cwd)?;
+    let cwd = cursor_agent_cwd(&state, file_path.clone(), cwd)?;
+    if provider.as_deref() == Some("codex") {
+        return codex_chat::send(app, state, cwd, file_path, mode.as_deref() == Some(""),
+            text, images.unwrap_or_default());
+    }
+    state.codex.clear();
     let continue_session = *state
         .cursor_agent
         .has_session
@@ -1701,6 +1697,7 @@ fn cursor_agent_stop(window: WebviewWindow,
     state: State<'_, TerminalState>) -> Result<(), String> {
     let state = state.session(window.label());
     kill_cursor_agent_turn(&state);
+    state.codex.clear();
     if let Ok(mut guard) = state.cursor_agent.has_session.lock() {
         *guard = false;
     }
@@ -2411,27 +2408,6 @@ mod version_label_tests {
     #[test]
     fn dev_git_suffix_from_commit_only() {
         assert_eq!(dev_git_suffix("abc1234"), Some("git.abc1234".to_string()));
-    }
-}
-
-#[tauri::command(async)]
-fn current_checkout_install_info() -> CheckoutInstallInfo {
-    let Some(root_dir) = find_lumina_source_dir() else {
-        return CheckoutInstallInfo {
-            available: false,
-            command: None,
-            label: "No Lumina source checkout was found in the usual locations.".to_string(),
-        };
-    };
-
-    let root_dir = root_dir.to_string_lossy().to_string();
-    CheckoutInstallInfo {
-        available: true,
-        command: Some(format!(
-            "cd {} && LUMINA_LOCAL_BUILD=1 bash install.sh",
-            shell_quote(&root_dir)
-        )),
-        label: format!("Install current checkout from {root_dir}"),
     }
 }
 
@@ -3325,6 +3301,7 @@ pub fn run() {
         .manage(FileWatchState::default())
         .manage(editor_mcp::EditorMcpState::default())
         .manage(SourceWatchState::default())
+        .manage(app_update::RunningBuild::capture())
         .manage(app_update::UpdateLock::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
@@ -3369,6 +3346,7 @@ pub fn run() {
             claude_chat_send,
             claude_chat_stop,
             claude_save_pasted_image,
+            assistant_attachments::composer_paste,
             cursor_agent_send,
             cursor_agent_stop,
             home_dir_path,
@@ -3385,6 +3363,10 @@ pub fn run() {
             reveal_in_file_manager,
             sync_app_menu,
             set_unavailable_commands,
+            app_update::restart_state,
+            restart::launch_replacement,
+            restart::restart_document,
+            restart::editor_ready,
             document_windows::drain_pending_open_paths,
             document_windows::open_document_window,
             document_windows::open_guide_window,
@@ -3396,7 +3378,7 @@ pub fn run() {
             watch_source_checkout,
             unwatch_source_checkout,
             open_external_url,
-            current_checkout_install_info,
+            app_update::run_installer,
             latest_lumina_repo_tag,
             app_update::prepare_update,
             app_update::install_prepared_update,

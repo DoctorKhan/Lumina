@@ -102,8 +102,9 @@ test("startup update check is quiet and exposes an install badge", () => {
   assert.doesNotMatch(main, /click Install to rebuild/);
   assert.match(main, /is the latest version\./);
   assert.match(html, /id="install-progress"/);
-  assert.match(main, /feedInstallProgressFromTerminal/);
-  assert.match(main, /trackInstallProgress: true/);
+  assert.match(main, /await backgroundInstall\(tag, line =>/);
+  assert.match(rust, /app_update::run_installer/);
+  assert.doesNotMatch(main, /runCommandInTerminal|toggleTerminal\(true\)|trackInstallProgress/);
 });
 
 test("install.sh force-fetches managed checkout so rewritten tags do not abort", () => {
@@ -221,7 +222,9 @@ test("terminal and Claude share a resizable right-side rail", () => {
   // Hermes rides the same Agent pane as Cursor Agent, selected from the AI menu,
   // and is the default assistant when no last-used choice is stored.
   assert.match(html, /data-ai-provider="hermes"/);
-  assert.match(main, /storedAiProvider === 'agent' \|\| storedAiProvider === 'claude' \? storedAiProvider : 'hermes'/);
+  assert.match(main, /storedAssistant\(storedAiProvider\)/);
+  assert.match(html, /data-ai-provider="codex"/);
+  assert.match(rust, /"codex", "OpenAI Codex"/);
   assert.match(html, /id="agent-provider-name"/);
   assert.match(main, /function isAgentPaneProvider\(/);
   assert.match(main, /function syncAgentPaneLabels\(/);
@@ -241,7 +244,6 @@ test("terminal and Claude share a resizable right-side rail", () => {
   assert.match(html, /id="terminal-new-tab-btn"/);
   assert.match(html, /id="terminal-host"/);
   assert.match(main, /createTerminalTab\(/);
-  assert.match(main, /runCommandInTerminal\([\s\S]*createTerminalTab/);
   assert.match(main, /tab\.lastFitCols/);
   assert.match(main, /tab\.terminal\.cols === tab\.lastFitCols && tab\.terminal\.rows === tab\.lastFitRows/);
   assert.match(main, /resizeTerminals\(\{ settle: false \}\)/);
@@ -501,5 +503,5 @@ test("confirmations wait for an answer", () => {
   assert.doesNotMatch(main, /window\.confirm\(/);
   assert.doesNotMatch(main, /(?<!await |function )confirmAction\(/);
   const install = main.match(/async function installCurrentCheckout\(\) \{([\s\S]*?)\n        \}/);
-  assert.match(install[1], /await ensureSourceCheckoutInfo\(\);\s*if \(!currentCheckoutInstallCommand\)/);
+  assert.match(install[1], /await ensureSourceCheckoutInfo\(\);\s*if \(!luminaSourceDir\)/);
 });

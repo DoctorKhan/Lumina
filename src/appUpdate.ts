@@ -1,7 +1,7 @@
 // Gets updates ready in the background so installing one is just a restart.
 // The work happens in src-tauri/src/app_update.rs.
 
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 
 /**
  * - `pending`: released, but its download is still being built; ask again soon
@@ -57,4 +57,72 @@ export async function prepareUpdate(tag: string, now: number = Date.now()): Prom
 
 export function installPreparedUpdate(tag: string): Promise<void> {
     return invoke('install_prepared_update', { tag });
+}
+
+// A local build can replace the bundle without changing its release version.
+interface RestartHooks {
+    confirm: (changed: boolean) => Promise<boolean>;
+    flush: () => Promise<void>;
+    ready: () => boolean;
+    restart: () => Promise<void>;
+    report: (message: string) => void;
+}
+
+export function restartController(hooks: RestartHooks) {
+    let busy = false;
+    let dismissed = false;
+    return async (automatic = false): Promise<void> => {
+        if (busy || (automatic && dismissed)) return;
+        busy = true;
+        try {
+            const [changed, single] = await invoke<[boolean, boolean]>('restart_state');
+            if (automatic && (!changed || !single)) return;
+            if (!single) {
+                hooks.report('Save and close other Lumina tabs and windows before restarting.');
+                return;
+            }
+            if (changed) dismissed = true;
+            if (!await hooks.confirm(changed)) return;
+            await hooks.flush();
+            const [, stillSingle] = await invoke<[boolean, boolean]>('restart_state');
+            if (!stillSingle || !hooks.ready()) {
+                hooks.report('Restart paused. Finish saving, resolve any file alerts and close other tabs first.');
+                return;
+            }
+            await hooks.restart();
+        } catch (error) {
+            hooks.report('Could not restart Lumina: ' + String(error));
+        } finally {
+            busy = false;
+        }
+    };
+}
+
+export function watchInstalledBuild(check: () => void): void {
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    const poll = () => { if (document.hasFocus()) check(); };
+    window.addEventListener('focus', poll);
+    window.setInterval(poll, 15000);
+}
+
+// Native process completion is authoritative. Hiding the progress card must
+// never detach the log listener or cancel completion handling.
+export async function backgroundInstall(tag: string | null, onLine: (line: string) => void): Promise<void> {
+    const progress = new Channel<string>();
+    progress.onmessage = onLine;
+    await invoke('run_installer', { tag, progress });
+}
+
+export async function handoffRestart(
+    document: string | null,
+    saved: () => boolean,
+    quit: () => Promise<void>
+): Promise<void> {
+    if (!saved()) throw new Error('Save your changes before restarting.');
+    await invoke('launch_replacement', { document });
+    const [, single] = await invoke<[boolean, boolean]>('restart_state');
+    if (!single || !saved()) {
+        throw new Error('This window changed while restarting. Both copies have been left open.');
+    }
+    await quit();
 }

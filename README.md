@@ -17,10 +17,21 @@ task shortcuts used to build and ship Lumina.
   edited Markdown back to disk.
 - Provides native menus for file actions, undo/redo, preview HTML copy, view
   toggles, updates, and repository links.
-- Includes optional side panes for an embedded terminal and a Claude workflow for
-  sending context and pulling edited content back into Lumina.
+- Includes an embedded terminal and a choice of Claude, OpenAI Codex, Cursor Agent
+  and Hermes in the Assistant menu.
 - Builds into a Tauri desktop app with macOS file association support.
 - Opens each document in its own native macOS tab.
+
+## OpenAI Codex and screenshot paste
+
+Choose **Assistant → OpenAI Codex**. Lumina uses the local Codex CLI and its
+existing sign-in. Run `codex login` in a terminal if needed. **Ask** is read-only.
+**Agent** allows workspace edits for a saved document. New chat clears the
+conversation. A different document, workspace or access mode starts a new thread.
+
+In either assistant composer on macOS, paste a screenshot with **⌘V** or **⌃V**.
+Wait for the image marker before sending. Delete a marker to omit that image.
+Claude receives embedded image data and Codex receives explicit image attachments.
 
 ## Install
 
@@ -37,6 +48,12 @@ tested. Known differences there: documents open as separate windows instead of
 native tabs, and the in-app update/install button is macOS-only (download new
 versions from Releases). Release builds are not code-signed yet, so macOS
 Gatekeeper and Windows SmartScreen warn the first time you open the app.
+
+### In-app installation
+
+Local rebuilds and fallback updates run in the background. You can keep
+editing or dismiss the progress card without interrupting the install.
+Lumina asks when to restart. The terminal remains available from View.
 
 ### macOS installer script
 

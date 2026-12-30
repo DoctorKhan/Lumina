@@ -48,6 +48,19 @@ moving UI logic into Rust; keep Rust for work that needs speed or OS access
 
 ## Done
 
+- 2026-12-30: Reloads keep your place (`src/reloadPosition.ts`). Disk changes,
+  assistant edits and reverts go through `replaceTextInPlace`: caret, selection
+  and both panes' scroll follow the text they were at, or the most similar line.
+  Each file's place is also saved (`src/readingPlaces.ts`) and restored when it
+  opens again, found by its surrounding text if the file changed meanwhile.
+  Don't use `editor.load` or `setEditorContent` for the document already open.
+
+- 2026-12-30: Text selected in the preview is the assistant's selection too
+  (`src/previewSelection.ts`). It is mapped to its exact Markdown and made the
+  source editor's selection, so chips, context and editor tools need no second
+  path. Where rendered text can't be matched with certainty, the whole block is
+  selected. The context block also tells every assistant to edit the file on disk.
+
 - 2026-12-21: Confirmations use `confirmAction`. `window.confirm` returns a promise
   under Tauri, so every "are you sure" used to pass, including closing an unsaved
   untitled document. Install from Local Build now finds the checkout by itself.

@@ -11,15 +11,19 @@
             openGuideWindow,
             reportWindowDocument
         } from './documentWindow.ts';
+        import { agentName, storedAssistant, selectedImages, wireControlPaste, clipboardImage } from './assistantComposer.ts';
         import { isMacOS, releasePageUrl } from './platform.ts';
-        import { relaunch } from '@tauri-apps/plugin-process';
+        import { exit, relaunch } from '@tauri-apps/plugin-process';
         import { open as openDialog, save as saveDialog, message as messageDialog, ask as askDialog } from '@tauri-apps/plugin-dialog';
         import { updateCheckDialog } from './updateCheckDialog.ts';
-        import { installPreparedUpdate, PENDING_RETRY_MS, prepareUpdate, updateBadge } from './appUpdate.ts';
+        import { handoffRestart, backgroundInstall, restartController, watchInstalledBuild, installPreparedUpdate, PENDING_RETRY_MS, prepareUpdate, updateBadge } from './appUpdate.ts';
         import { createOwnWriteTracker } from './ownWrites.ts';
         import { SourceEditor } from './sourceEditor.ts';
         import { blockLines, collectBlockElements, relexProse, renderBlocks, toSourceLines } from './previewBlocks.ts';
         import { PreviewEditor } from './previewEdit.ts';
+        import { wirePreviewSelection } from './previewSelection.ts';
+        import { PreviewPlace, mapPositions } from './reloadPosition.ts';
+        import { anchorAt, findPlace, savePlace } from './readingPlaces.ts';
         import { lexBlocks, styleDivBlocks } from './previewDivs.ts';
         import { OutlinePane } from './outlinePane.ts';
         import { nextMatchIndex, previousMatchIndex, previewTargetForMatch } from './findMatches.ts';
@@ -246,6 +250,7 @@ const claudeWorkspaceStatus = document.getElementById('claude-workspace-status')
         const agentInput = document.getElementById('agent-input');
         const agentStopBtn = document.getElementById('agent-stop-btn');
         const agentNewBtn = document.getElementById('agent-new-btn');
+        const codexMode = document.getElementById('codex-mode');
         const agentModeSelect = document.getElementById('agent-mode');
         const agentForceCheckbox = document.getElementById('agent-force');
         const agentForceLabel = document.getElementById('agent-force-label');
@@ -316,8 +321,6 @@ const claudeWorkspaceStatus = document.getElementById('claude-workspace-status')
         let terminalPtyHangupUnlisten = null;
         let installProgressTracking = false;
         let installProgressState = null;
-        let installProgressLineBuffer = '';
-        let installProgressEndTimer = null;
         let installProgressAnchor = createInstallProgressAnchorState();
         let installProgressTickTimer = null;
         const installProgressTickMs = 400;
@@ -344,8 +347,8 @@ let claudeWorkspaceFilePath = null;
         const storedAiProvider = localStorage.getItem(activeAiProviderKey);
         // Hermes is the default assistant; a stored last-used choice still wins.
         let activeAiProvider =
-            storedAiProvider === 'agent' || storedAiProvider === 'claude' ? storedAiProvider : 'hermes';
-        // CLI backing the current/last Agent-pane run ('cursor' | 'hermes'); the
+            storedAssistant(storedAiProvider);
+        // CLI backing the current/last Agent-pane run ('cursor' | 'hermes' | 'codex'); the
         // chat listener uses it to decide how to interpret stdout lines.
         let agentRunProvider = 'cursor';
         let agentChatUnlisten = null;
@@ -371,7 +374,6 @@ let claudeWorkspaceFilePath = null;
         let lastUpdateCheckOutcome = null;
         let updateCheckInProgress = false;
         let updateCheckPromise = null;
-        let currentCheckoutInstallCommand = null;
         let currentFilePath = null;
         let currentFileMtime = 0;
         let autosaveTimer = null;
@@ -394,7 +396,6 @@ const maxRecentFilePaths = 10;
         const repoUrl = 'https://github.com/DoctorKhan/Lumina';
         const releaseApiUrl = 'https://api.github.com/repos/DoctorKhan/Lumina/releases/latest';
         const tagsApiUrl = 'https://api.github.com/repos/DoctorKhan/Lumina/tags?per_page=100';
-        const publicInstallerUrl = 'https://raw.githubusercontent.com/DoctorKhan/Lumina/main/install.sh';
 
         function applyVersionLabel(label) {
             const trimmed = String(label ?? '').trim();
@@ -765,6 +766,7 @@ const maxRecentFilePaths = 10;
 
         /** Moves the source to `offset`, leaving the preview where it is. */
         function showInSource(offset, position = 'center') {
+            previewPlace.reset();
             editor.setSelectionRange(offset, offset);
             editor.reveal(offset, position);
             editorJumpSettlesAt = performance.now() + 300;
@@ -794,6 +796,106 @@ const maxRecentFilePaths = 10;
                 return updatePreview();
             },
             notify: setUpdateStatus
+        });
+
+        const previewPlace = new PreviewPlace(preview, {
+            lineForTop: (top) => previewLineForTop(top),
+            topForLine: (line) => previewTopForLine(line)
+        });
+
+        /** Scrolls the source without the preview following. */
+        function placeSourceAt(line) {
+            if (sourceCollapsed) return;
+            editor.scrollToLine(line);
+            editorJumpSettlesAt = performance.now() + 300;
+            editorScrollTopSyncedByJump = editor.scrollTop;
+        }
+
+        /** Replaces the text as one undo step, keeping both panes where they were. */
+        function replaceTextInPlace(next) {
+            const before = editor.value;
+            const { selectionStart, selectionEnd, topLine } = editor;
+            const atTop = editor.scrollTop <= 0;
+            pushEditorHistory();
+            editor.value = next;
+            const after = editor.value;
+            const positions = mapPositions(before, after);
+            const start = positions.offset(selectionStart, 'start');
+            const end = selectionEnd === selectionStart ? start : positions.offset(selectionEnd, 'end');
+            editor.setSelectionRange(start, Math.max(start, end));
+            placeSourceAt(atTop ? 0 : positions.line(topLine));
+            if (previewEditor.editing) keepPreviewScroll = true;
+            else previewPlace.capture(lastInputRenderedSource ?? before, after);
+        }
+
+        // Remember where each file was being read, for the next time it opens.
+        let readingPlaceTimer = null;
+        function scheduleReadingPlaceSave() {
+            if (!currentFilePath) return;
+            readingPlaceTimer ??= setTimeout(() => {
+                readingPlaceTimer = null;
+                // Mid-render the preview's position means nothing yet.
+                if (!saveReadingPlace()) scheduleReadingPlaceSave();
+            }, 400);
+        }
+
+        /** Source line at the top of the preview. */
+        function previewTopLine() {
+            return preview.scrollTop <= 0 ? 0 : previewLineForTop(preview.scrollTop) ?? 0;
+        }
+
+        /** False when the panes are not settled enough to save. */
+        function saveReadingPlace() {
+            if (!currentFilePath) return true;
+            const text = editor.value;
+            if (previewPlace.waiting || previewPipelineBusy || text !== lastInputRenderedSource) return false;
+            const lines = text.split('\n');
+            const previewLine = previewTopLine();
+            const sourceLine = sourceCollapsed ? previewLine : editor.scrollTop <= 0 ? 0 : editor.topLine;
+            const caret = editor.selectionEnd;
+            savePlace(localStorage, currentFilePath, {
+                preview: anchorAt(lines, previewLine),
+                source: anchorAt(lines, sourceLine),
+                caret: {
+                    ...anchorAt(lines, editor.lineAt(caret)),
+                    column: caret === 0 ? 0 : caret - text.lastIndexOf('\n', caret - 1) - 1
+                }
+            });
+            return true;
+        }
+
+        /** Saves now if a change is waiting; before leaving the document. */
+        function flushReadingPlace() {
+            if (readingPlaceTimer == null) return;
+            clearTimeout(readingPlaceTimer);
+            readingPlaceTimer = null;
+            saveReadingPlace();
+        }
+
+        function restoreReadingPlace(path) {
+            const text = editor.value;
+            const place = findPlace(localStorage, path, text);
+            if (!place) return;
+            editor.setSelectionRange(place.caret, place.caret);
+            placeSourceAt(place.sourceLine);
+            previewPlace.open(place.previewLine, text);
+        }
+
+        wirePreviewSelection(preview, {
+            text: () => editor.value,
+            blocks() {
+                if (previewPipelineBusy || editor.value !== lastInputRenderedSource) return null;
+                return previewBlockElements.flatMap((element, index) =>
+                    element?.isConnected ? [{ element, lines: previewBlockLines[index] }] : []
+                );
+            },
+            editing: () => previewEditor.editing,
+            selection: () => ({ from: editor.selectionStart, to: editor.selectionEnd }),
+            select({ from, to }) {
+                editor.setSelectionRange(from, to);
+                scheduleAssistantContextChips();
+                scheduleCommandAvailability();
+            }
         });
 
         function scheduleEditorMetrics() {
@@ -1052,12 +1154,15 @@ const maxRecentFilePaths = 10;
         });
 
         function setEditorContent(content, label, fullPath = '') {
+            flushReadingPlace();
             editor.load(content);
+            previewPlace.reset();
             outlinePane.reset();
             editorEditGeneration = 0;
             setFilenameLabel(label, fullPath);
             charCount.textContent = `${content.length.toLocaleString()} chars`;
             syncDocumentDirtyFromContent();
+            if (fullPath) restoreReadingPlace(fullPath);
             schedulePreviewUpdate({ preferIdle: true });
         }
 
@@ -1275,7 +1380,7 @@ function currentSelectionText() {
 }
 
 // ----- Assistant context ---------------------------------------------------
-// Every message to Claude / Cursor Agent / Hermes carries a snapshot of the
+// Every message to Claude / OpenAI Codex / Cursor Agent / Hermes carries a snapshot of the
 // editor (file, section, cursor, selection) taken when it is sent, shown as a
 // chip above the composer that the user can switch off.
 const assistantContextStorageKey = (key) => `lumina-${key}-editor-context`;
@@ -1442,7 +1547,7 @@ function applyExternalFileUpdate(file) {
         return;
     }
     currentFileMtime = file.modifiedMs ?? currentFileMtime;
-    editor.value = file.content;
+    replaceTextInPlace(file.content);
     markDocumentPersisted(file.content);
     updateEditorMetrics();
     void updatePreview();
@@ -1457,13 +1562,8 @@ function applyAssistantEdit(file) {
         showDocumentAlertBanner('disk-changed', file);
         return;
     }
-    pushEditorHistory();
-    const { selectionStart, selectionEnd, scrollTop } = editor;
     currentFileMtime = file.modifiedMs ?? currentFileMtime;
-    editor.value = file.content;
-    const length = file.content.length;
-    editor.setSelectionRange(Math.min(selectionStart, length), Math.min(selectionEnd, length));
-    editor.scrollTop = scrollTop;
+    replaceTextInPlace(file.content);
     markDocumentPersisted(file.content);
     updateEditorMetrics();
     void updatePreview();
@@ -1491,11 +1591,7 @@ async function applyAssistantBufferEdit(newContent, provider) {
         { path: currentFilePath, content: editor.value, provider },
         reviewOpen
     );
-    pushEditorHistory();
-    const { selectionStart, selectionEnd, scrollTop } = editor;
-    editor.value = newContent;
-    editor.setSelectionRange(Math.min(selectionStart, newContent.length), Math.min(selectionEnd, newContent.length));
-    editor.scrollTop = scrollTop;
+    replaceTextInPlace(newContent);
     if (currentFilePath) {
         const file = await writeOpenDocument(currentFilePath, newContent);
         currentFileMtime = file.modifiedMs ?? currentFileMtime;
@@ -1570,8 +1666,7 @@ async function revertAssistantEdit() {
         hideDocumentAlertBanner();
         return;
     }
-    pushEditorHistory();
-    editor.value = baseline.content;
+    replaceTextInPlace(baseline.content);
     try {
         if (!currentFilePath) throw new Error('unsaved document');
         const file = await writeOpenDocument(currentFilePath, baseline.content);
@@ -1841,8 +1936,10 @@ async function applyPendingExternalFile() {
     if (!file) return;
     hideDocumentAlertBanner();
     currentFileMtime = file.modifiedMs ?? currentFileMtime;
-    setEditorContent(file.content, `Editing: ${file.path}`, file.path);
+    replaceTextInPlace(file.content);
     markDocumentPersisted(file.content);
+    updateEditorMetrics();
+    void updatePreview();
     editor.focus();
     setUpdateStatus(`Reloaded ${basename(file.path)} from disk.`);
 }
@@ -1851,11 +1948,13 @@ async function applyPendingRecoverySnapshot() {
     const recovery = pendingRecoverySnapshot;
     if (!recovery) return;
     hideDocumentAlertBanner();
-    setEditorContent(
-        recovery.content,
-        currentFilePath ? `Editing: ${currentFilePath}` : 'Untitled document',
-        currentFilePath || ''
-    );
+    if (currentFilePath) {
+        replaceTextInPlace(recovery.content);
+        updateEditorMetrics();
+        void updatePreview();
+    } else {
+        setEditorContent(recovery.content, 'Untitled document');
+    }
     syncDocumentDirtyFromContent();
     await deleteRecoveryForCurrentFile();
     editor.focus();
@@ -1866,8 +1965,10 @@ async function applyReloadFromDisk(file) {
     if (!file) return;
     hideDocumentAlertBanner();
     currentFileMtime = file.modifiedMs ?? 0;
-    setEditorContent(file.content, `Editing: ${file.path}`, file.path);
+    replaceTextInPlace(file.content);
     markDocumentPersisted(file.content);
+    updateEditorMetrics();
+    void updatePreview();
     await deleteRecoveryForCurrentFile();
     editor.focus();
     setUpdateStatus(`Reloaded ${basename(file.path)} from disk.`);
@@ -1880,6 +1981,7 @@ async function refreshEditorFromDisk(file, { identical = false } = {}) {
     } else {
         markDocumentPersisted(editor.value);
     }
+    previewPlace.capture(lastInputRenderedSource ?? editor.value, editor.value);
     schedulePreviewUpdate();
     editor.focus();
 }
@@ -2130,6 +2232,7 @@ async function openRecentFile(recentIndex = null) {
             previewLayoutRefreshFrame = requestAnimationFrame(() => {
                 previewLayoutRefreshFrame = null;
                 rebuildPreviewLineMap();
+                previewPlace.layoutChanged();
                 outlinePane.layoutChanged();
             });
         }
@@ -2338,7 +2441,8 @@ async function openRecentFile(recentIndex = null) {
             rebuildPreviewLineMap();
             if (findBarVisible && findNeedle()) updateFindMatchStatus();
             else clearPreviewFind();
-            if (keepPreviewScroll) preview.scrollTop = scrollTop;
+            if (previewPlace.restore(rawValue)) { /* back where the reader was */ }
+            else if (keepPreviewScroll) preview.scrollTop = scrollTop;
             else syncPreviewScrollToEditor();
             keepPreviewScroll = false;
             outlinePane.update();
@@ -2699,13 +2803,10 @@ function hideInstallUpdateBadge() {
 }
 
         function beginInstallProgressSession() {
-            clearTimeout(installProgressEndTimer);
-            installProgressEndTimer = null;
             clearInterval(installProgressTickTimer);
             installProgressTickTimer = null;
             installProgressTracking = true;
             installProgressState = createInstallProgressState();
-            installProgressLineBuffer = '';
             installProgressAnchor = createInstallProgressAnchorState();
             updateStatus.classList.add('hidden');
             installProgressRoot.classList.remove('hidden');
@@ -2713,7 +2814,7 @@ function hideInstallUpdateBadge() {
             if (installProgressPercent) {
                 installProgressPercent.textContent = '—';
             }
-            installProgressDetail.textContent = 'Waiting for the installer in the terminal…';
+            installProgressDetail.textContent = 'Preparing installation…';
             installProgressDetail.title = '';
             installProgressTickTimer = setInterval(() => {
                 if (!installProgressTracking || !installProgressState) {
@@ -2724,38 +2825,12 @@ function hideInstallUpdateBadge() {
         }
 
         function endInstallProgressSession() {
-            clearTimeout(installProgressEndTimer);
-            installProgressEndTimer = null;
             clearInterval(installProgressTickTimer);
             installProgressTickTimer = null;
             installProgressTracking = false;
             installProgressState = null;
-            installProgressLineBuffer = '';
             installProgressRoot.classList.add('hidden');
             updateStatus.classList.remove('hidden');
-        }
-
-        function scheduleEndInstallAfterComplete() {
-            if (installProgressEndTimer) {
-                return;
-            }
-            installProgressEndTimer = setTimeout(() => {
-                installProgressEndTimer = null;
-                endInstallProgressSession();
-                const target = latestReleaseTag
-                    ? String(latestReleaseTag).trim()
-                    : 'the new build';
-                setUpdateStatus(`Install finished (${target}). Relaunching…`);
-                void (async () => {
-                    try {
-                        await relaunch();
-                    } catch (_) {
-                        setUpdateStatus(
-                            `Install finished (${target}). Quit Lumina completely and open it again (e.g. from /Applications) to load the new version. The title bar shows the version after relaunch.`
-                        );
-                    }
-                })();
-            }, 2000);
         }
 
         function syncInstallProgressView() {
@@ -2794,48 +2869,26 @@ function hideInstallUpdateBadge() {
             installProgressDetail.title = view.title;
         }
 
-        function feedInstallProgressFromTerminal(raw) {
-            if (!installProgressTracking || !installProgressState) {
-                return;
-            }
-            installProgressLineBuffer += raw;
-            const parts = installProgressLineBuffer.split(/\r\n|\n|\r/);
-            installProgressLineBuffer = parts.pop() || '';
-            for (const part of parts) {
-                const { changed, done, failed } = processInstallProgressLine(installProgressState, part);
-                if (changed || done) {
+        async function installInBackground(tag = null) {
+            if (installProgressTracking) return;
+            beginInstallProgressSession();
+            try {
+                await backgroundInstall(tag, line => {
+                    if (!installProgressState) return;
+                    const { changed, done } = processInstallProgressLine(installProgressState, line);
+                    if (!changed && !done) return;
                     refreshInstallProgressAnchor(installProgressAnchor, installProgressState);
                     syncInstallProgressView();
-                }
-                if (done && failed) {
-                    // Installer/build failed or was interrupted — close the card and
-                    // surface the error rather than relaunching into a stale build.
-                    endInstallProgressSession();
-                    setUpdateStatus('Install/rebuild failed — see the terminal for details.');
-                    return;
-                }
-                if (done) {
-                    scheduleEndInstallAfterComplete();
-                }
-            }
-        }
-
-        function shellQuote(value) {
-            return `'${String(value).replaceAll("'", "'\\''")}'`;
-        }
-
-        function releaseInstallCommand(tagName) {
-            return `echo "Downloading the Lumina installer…" && curl -fL --connect-timeout 30 --retry 2 ${publicInstallerUrl} | GIT_REF=${shellQuote(tagName)} bash`;
-        }
-
-        function waitForTerminalToSettle(ms) {
-            return new Promise((resolve) => {
-                requestAnimationFrame(() => {
-                    requestAnimationFrame(() => {
-                        setTimeout(resolve, ms);
-                    });
                 });
-            });
+            } catch (error) {
+                endInstallProgressSession();
+                setUpdateStatus('Installation failed. Try again from the Lumina menu.');
+                await messageDialog(String(error), { title: 'Installation failed', kind: 'error' });
+                return;
+            }
+            endInstallProgressSession();
+            setUpdateStatus('Installed. Restart Lumina when ready.');
+            await restartLumina();
         }
 
         function isPtyOrShellWriteErrorMessage(message) {
@@ -2915,9 +2968,6 @@ function hideInstallUpdateBadge() {
                     const data = payload.data ?? '';
                     const tab = tabId ? getTerminalTab(tabId) : null;
                     if (!tab) return;
-                    if (tab.trackInstall) {
-                        feedInstallProgressFromTerminal(data);
-                    }
                     const stick = tabId === activeTerminalTabId && isTermAtBottom(tab.terminal);
                     tab.terminal.write(data);
                     if (stick) {
@@ -2966,7 +3016,7 @@ function hideInstallUpdateBadge() {
             updateTerminalStatusLabel();
         }
 
-        async function createTerminalTab({ title = 'Shell', activate = true, trackInstall = false } = {}) {
+        async function createTerminalTab({ title = 'Shell', activate = true } = {}) {
             await ensureTerminalListeners();
             const id = nextTerminalTabId();
             const hostEl = document.createElement('div');
@@ -3001,7 +3051,6 @@ function hideInstallUpdateBadge() {
                 started: false,
                 spawnError: null,
                 inputBuffer: '',
-                trackInstall,
                 lastFitCols: 0,
                 lastFitRows: 0,
                 scrollBottomRaf: null,
@@ -3087,48 +3136,6 @@ function hideInstallUpdateBadge() {
                 await respawnShellProcess(tabId);
                 await invoke('terminal_write', { tabId, data });
             }
-        }
-
-        /**
-         * Injects a full line into the shell. Sends a single `terminal_write` with
-         * the command and carriage return so the PTY line discipline gets one
-         * atomic line (xterm's `paste` path and split `onData` → invoke chains
-         * were racing and the shell could miss or mangle the line).
-         * Echoes the same line in the buffer so the full command is visible even
-         * before the host shell echoes.
-         */
-        async function runCommandInTerminal(
-            command,
-            label,
-            { trackInstallProgress: trackInstall = false } = {}
-        ) {
-            await toggleTerminal(true);
-            const tab = await createTerminalTab({
-                title: label || 'Command',
-                activate: true,
-                trackInstall
-            });
-            if (trackInstall) {
-                beginInstallProgressSession();
-            }
-            tab.inputBuffer = '';
-            tab.terminal.write(`\r\n\x1b[1m${label}\x1b[0m\r\n`);
-            tab.terminal.write(`\x1b[2m${command}\x1b[0m\r\n`);
-            scheduleTerminalScrollToBottom(tab);
-
-            await waitForTerminalToSettle(tab.started ? 180 : 600);
-
-            try {
-                await writeToTerminalPtyWithRetry(tab.id, `${command}\r`);
-            } catch (e) {
-                if (trackInstall) {
-                    endInstallProgressSession();
-                }
-                setUpdateStatus(`Terminal: ${e?.message || e}`);
-                tab.terminal.write(`\r\n\x1b[31m${e?.message || e}\x1b[0m\r\n`);
-                scheduleTerminalScrollToBottom(tab);
-            }
-            tab.terminal.focus();
         }
 
 async function resolveLatestUpdateTag() {
@@ -3292,7 +3299,11 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                 setUpdateStatus(`Couldn't install the downloaded update: ${error?.message || error}`);
                 return false;
             }
-            await relaunch();
+            try {
+                await restartEditor();
+            } catch (error) {
+                await messageDialog(String(error), { title: 'Restart Lumina', kind: 'warning' });
+            }
             return true;
         }
 
@@ -3367,23 +3378,8 @@ async function checkForUpdate({ background = false, force = false } = {}) {
             );
             if (!confirmed) return;
 
-            await runCommandInTerminal(
-                releaseInstallCommand(latestReleaseTag),
-                `Installing Lumina ${latestReleaseTag} from GitHub releases...`,
-                { trackInstallProgress: true }
-            );
+            await installInBackground(latestReleaseTag);
         hideInstallUpdateBadge();
-        }
-
-        async function loadCurrentCheckoutInstaller() {
-            try {
-                const info = await invoke('current_checkout_install_info');
-                if (!info.available || !info.command) return;
-
-                currentCheckoutInstallCommand = info.command;
-            } catch (_) {
-                currentCheckoutInstallCommand = null;
-            }
         }
 
         /**
@@ -3400,7 +3396,7 @@ async function checkForUpdate({ background = false, force = false } = {}) {
                 return;
             }
             await ensureSourceCheckoutInfo();
-            if (!currentCheckoutInstallCommand) {
+            if (!luminaSourceDir) {
                 setUpdateStatus('No Lumina source checkout was found to install from.');
                 return;
             }
@@ -3411,11 +3407,7 @@ async function checkForUpdate({ background = false, force = false } = {}) {
             );
             if (!confirmed) return;
 
-            await runCommandInTerminal(
-                currentCheckoutInstallCommand,
-                'Installing the current local checkout...',
-                { trackInstallProgress: true }
-            );
+            await installInBackground();
         }
 
         function cleanTerminalPath(path) {
@@ -3643,7 +3635,7 @@ async function checkForUpdate({ background = false, force = false } = {}) {
 // Core send: make sure the chat session is live, append the user turn to the
 // transcript, and hand it to the CLI over stream-json. A no-op for blank text or
 // while a reply is still streaming (use Stop to interrupt first).
-async function submitClaudeMessage(text, { display = null, contextLabel = null } = {}) {
+async function submitClaudeMessage(text, { display = null, contextLabel = null, images = [] } = {}) {
     const message = String(text ?? '').replace(/\s+$/, '');
     if (!message.trim()) return;
     if (claudeChatState && claudeChatState.busy) return;
@@ -3655,9 +3647,13 @@ async function submitClaudeMessage(text, { display = null, contextLabel = null }
         if (contextLabel) claudeChatState.turns[claudeChatState.turns.length - 1].contextLabel = contextLabel;
         renderClaudeChat();
         updateClaudeBusyUI();
-        await invoke('claude_chat_send', { text: message });
+        await invoke('claude_chat_send', { text: message, images });
     } catch (error) {
-        if (claudeChatState) claudeChatState.error = `Send failed: ${error?.message || error}`;
+        if (claudeChatState) {
+            claudeChatState.error = 'Send failed: ' + (error?.message || error);
+            claudeChatState.busy = false;
+            updateClaudeBusyUI();
+        }
         renderClaudeChat();
     }
 }
@@ -3678,7 +3674,7 @@ function resolvePastedImages(text, pastedImagePaths) {
 }
 
 function resolveClaudePastedImages(text) {
-    return resolvePastedImages(text, claudePastedImagePaths);
+    return selectedImages(text, claudePastedImagePaths);
 }
 
 function resolveAgentPastedImages(text) {
@@ -3689,11 +3685,11 @@ function resolveAgentPastedImages(text) {
 async function sendClaudeMessage(text) {
     if (!String(text ?? '').trim()) return;
     if (claudeChatState && claudeChatState.busy) return;
-    const resolved = resolveClaudePastedImages(text);
+    const images = resolveClaudePastedImages(text);
     claudePastedImagePaths.clear();
     claudePastedImageCounter.value = 0;
-    const prepared = await prepareAssistantMessage('claude', resolved);
-    await submitClaudeMessage(prepared.send, prepared);
+    const prepared = await prepareAssistantMessage('claude', text);
+    await submitClaudeMessage(prepared.send, { ...prepared, images });
 }
 
 // ----- Chat transcript rendering --------------------------------------------
@@ -4179,13 +4175,15 @@ async function dispatchAgentMessage(item, { fromQueue = false } = {}) {
         if (isHermes) {
             await invokeHermesAgentTurn(message, developLuminaMode && luminaSourceDir ? luminaSourceDir : null);
         } else {
-            agentRunProvider = 'cursor';
+            const codex = activeAiProvider === 'codex';
+            agentRunProvider = codex ? 'codex' : 'cursor';
             await invoke('cursor_agent_send', {
                 text: message,
                 filePath: currentFilePath || null,
-                mode: agentModeSelect?.value || null,
-                force: Boolean(agentForceCheckbox?.checked),
-                provider: 'cursor',
+                mode: codex ? item.codexMode : agentModeSelect?.value || null,
+                force: !codex && Boolean(agentForceCheckbox?.checked),
+                provider: agentRunProvider,
+                images: item.images,
                 cwd: developLuminaMode && luminaSourceDir ? luminaSourceDir : null
             });
         }
@@ -4238,10 +4236,10 @@ async function invokeHermesAgentTurn(prompt, cwd) {
     }
 }
 
-async function submitAgentMessage(text, { display = null, contextLabel = null } = {}) {
+async function submitAgentMessage(text, { display = null, contextLabel = null, images = [] } = {}) {
     const message = String(text ?? '').replace(/\s+$/, '');
     if (!message.trim()) return;
-    const item = { send: message, display, contextLabel };
+    const item = { send: message, display, contextLabel, images, codexMode: codexMode?.value ?? 'ask' };
     if (agentChatState && agentChatState.busy) {
         agentMessageQueue.push(item);
         appendAgentQueuedUserTurn(agentChatState, display ?? message);
@@ -4255,11 +4253,12 @@ async function submitAgentMessage(text, { display = null, contextLabel = null } 
 
 async function sendAgentMessage(text) {
     if (!String(text ?? '').trim()) return;
-    const resolved = resolveAgentPastedImages(text);
+    const images = selectedImages(text, agentPastedImagePaths);
+    const resolved = activeAiProvider === 'codex' ? text : resolveAgentPastedImages(text);
     agentPastedImagePaths.clear();
     agentPastedImageCounter.value = 0;
     const prepared = await prepareAssistantMessage('agent', resolved);
-    await submitAgentMessage(prepared.send, prepared);
+    await submitAgentMessage(prepared.send, { ...prepared, images });
 }
 
 async function stopAgentChat() {
@@ -4298,8 +4297,9 @@ async function pullAgentWorkspaceFile() {
 
     try {
         const file = await invoke('open_file_path', { path: agentWorkspaceFilePath });
-        editor.load(file.content);
-        schedulePreviewUpdate();
+        replaceTextInPlace(file.content);
+        updateEditorMetrics();
+        void updatePreview();
         editor.focus();
         setUpdateStatus('Pulled Agent workspace file into the editor.');
     } catch (error) {
@@ -4369,6 +4369,7 @@ function autoSizeAgentInput() {
 
 function wireComposerImagePaste(input, pastedImagePaths, counterRef, autoSizeFn) {
     if (!input) return;
+    if (isMacOS) wireControlPaste(input, setUpdateStatus);
     input.addEventListener('paste', (event) => {
         const items = event.clipboardData?.items;
         if (!items) return;
@@ -4379,13 +4380,18 @@ function wireComposerImagePaste(input, pastedImagePaths, counterRef, autoSizeFn)
                 if (file) images.push(file);
             }
         }
+        if (!images.length) {
+            images.push(...Array.from(event.clipboardData.files || []).filter(file => file.type.startsWith('image/')));
+        }
         if (!images.length) return;
         event.preventDefault();
+        input.readOnly = true;
         (async () => {
             for (const file of images) {
                 await handleComposerImagePaste(file, input, pastedImagePaths, counterRef, autoSizeFn);
             }
-        })();
+        })().catch(error => setUpdateStatus('Could not paste image: ' + error))
+            .finally(() => { input.readOnly = false; });
     });
 }
 
@@ -4397,6 +4403,7 @@ function wireAgentInputBar() {
     agentInput.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
+            if (agentInput.readOnly) return;
             const text = agentInput.value;
             agentInput.value = '';
             agentInput.style.height = '';
@@ -4407,6 +4414,7 @@ function wireAgentInputBar() {
     });
     agentInputBar.addEventListener('submit', (event) => {
         event.preventDefault();
+        if (agentInput.readOnly) return;
         const text = agentInput.value;
         agentInput.value = '';
         agentInput.style.height = '';
@@ -4421,9 +4429,10 @@ function wireAgentInputBar() {
 // composer text stays short — matches the regular Claude CLI paste UX.
 async function handleComposerImagePaste(file, input, pastedImagePaths, counterRef, autoSizeFn) {
     if (!file || !input) return;
-    const buffer = await file.arrayBuffer();
+    const image = await clipboardImage(file);
+    const buffer = await image.arrayBuffer();
     const bytes = Array.from(new Uint8Array(buffer));
-    const mime = file.type || 'image/png';
+    const mime = image.type || 'image/png';
     const extension = mime.split('/')[1] || 'png';
     let path;
     try {
@@ -4473,6 +4482,7 @@ function wireClaudeInputBar() {
     claudeInput.addEventListener('keydown', (event) => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
+            if (claudeInput.readOnly) return;
             const text = claudeInput.value;
             claudeInput.value = '';
             claudeInput.style.height = '';
@@ -4484,6 +4494,7 @@ function wireClaudeInputBar() {
 
     claudeInputBar.addEventListener('submit', (event) => {
         event.preventDefault();
+        if (claudeInput.readOnly) return;
         const text = claudeInput.value;
         claudeInput.value = '';
         claudeInput.style.height = '';
@@ -4503,8 +4514,9 @@ async function pullClaudeWorkspaceFile() {
 
     try {
         const file = await invoke('open_file_path', { path: claudeWorkspaceFilePath });
-        editor.load(file.content);
-        schedulePreviewUpdate();
+        replaceTextInPlace(file.content);
+        updateEditorMetrics();
+        void updatePreview();
         editor.focus();
         setUpdateStatus('Pulled Claude workspace file into the editor.');
     } catch (error) {
@@ -4645,7 +4657,6 @@ async function replaceSelectionFromClipboard() {
         async function ensureSourceCheckoutInfo() {
             if (sourceCheckoutInfoLoaded) return;
             sourceCheckoutInfoLoaded = true;
-            await loadCurrentCheckoutInstaller();
             await loadLuminaSourceDir();
         }
 
@@ -4796,7 +4807,7 @@ async function replaceSelectionFromClipboard() {
         }
 
         async function rebuildLumina({ auto = false } = {}) {
-            if (!currentCheckoutInstallCommand) {
+            if (!luminaSourceDir) {
                 setUpdateStatus('No installable Lumina checkout was detected.');
                 return;
             }
@@ -4804,18 +4815,12 @@ async function replaceSelectionFromClipboard() {
             clearAutoRebuildTimer();
             if (!auto) {
                 const confirmed = await confirmAction(
-                    `Rebuild Lumina from source and reinstall?\n\n${luminaSourceDir || ''}\n\nThe app will rebuild (may take several minutes) and relaunch.`,
+                    `Rebuild Lumina from source and reinstall?\n\n${luminaSourceDir || ''}\n\nThe app will rebuild (may take several minutes) and ask when to restart.`,
                     'Rebuild'
                 );
                 if (!confirmed) return;
             }
-            await runCommandInTerminal(
-                currentCheckoutInstallCommand,
-                auto
-                    ? 'Auto-rebuilding Lumina from the source checkout…'
-                    : 'Rebuilding Lumina from the source checkout...',
-                { trackInstallProgress: true }
-            );
+            await installInBackground();
         }
 
         function setPaneToggleState(button, active, activeClasses) {
@@ -4829,22 +4834,23 @@ async function replaceSelectionFromClipboard() {
 
         // 'agent' (Cursor) and 'hermes' share the Agent pane; only the CLI differs.
         function isAgentPaneProvider(provider) {
-            return provider === 'agent' || provider === 'hermes';
+            return provider === 'agent' || provider === 'hermes' || provider === 'codex';
         }
 
         function agentProviderName() {
-            return activeAiProvider === 'hermes' ? 'Hermes' : 'Cursor Agent';
+            return agentName(activeAiProvider);
         }
 
         function syncAgentPaneLabels() {
             const name = agentProviderName();
-            const isHermes = activeAiProvider === 'hermes';
+            const cursor = activeAiProvider === 'agent';
+            codexMode?.classList.toggle('hidden', activeAiProvider !== 'codex');
             if (agentProviderNameEl) agentProviderNameEl.textContent = name;
             if (agentEmpty) agentEmpty.textContent = `Ask ${name} about your project — replies render as formatted chat.`;
             if (agentInput) agentInput.placeholder = `Message ${name}…  (Enter to send · Shift+Enter for newline)`;
             // Mode and Force map to cursor-agent CLI flags, so hide them for Hermes.
-            agentModeSelect?.classList.toggle('hidden', isHermes);
-            agentForceLabel?.classList.toggle('hidden', isHermes);
+            agentModeSelect?.classList.toggle('hidden', !cursor);
+            agentForceLabel?.classList.toggle('hidden', !cursor);
         }
 
         function syncAiToggleButton() {
@@ -4889,13 +4895,19 @@ async function replaceSelectionFromClipboard() {
         }
 
         async function setActiveAiProvider(provider) {
-            if (provider !== 'claude' && provider !== 'agent' && provider !== 'hermes') return;
+            if (provider !== 'claude' && !isAgentPaneProvider(provider)) return;
             if (provider === activeAiProvider) {
                 closeAiPickerMenu();
                 return;
             }
+            if (agentChatState?.busy && isAgentPaneProvider(provider)) {
+                setUpdateStatus('Stop the current assistant run before switching agents.');
+                return;
+            }
             const wasClaude = claudeVisible;
             const wasAgent = agentVisible;
+            if (provider !== 'claude' && activeAiProvider === 'claude' && agentChatState?.turns?.length &&
+                (provider === 'agent' ? 'cursor' : provider) !== agentRunProvider) await newAgentChat();
             const sameAgentPane = isAgentPaneProvider(provider) && isAgentPaneProvider(activeAiProvider);
             activeAiProvider = provider;
             localStorage.setItem(activeAiProviderKey, provider);
@@ -5610,8 +5622,12 @@ async function replaceSelectionFromClipboard() {
         }
 
         function toggleSource() {
+            const line = previewTopLine();
+            previewPlace.hold();
             sourceCollapsed = !sourceCollapsed;
             editorContainer.classList.toggle('editor-collapsed', sourceCollapsed);
+            // The source may be far from what was read while it was hidden.
+            placeSourceAt(line);
             scheduleTerminalResizeAfterLayout();
             syncPaneToggleButtons();
         }
@@ -5634,6 +5650,37 @@ async function replaceSelectionFromClipboard() {
             }
             return String(payload ?? '');
         }
+
+        async function restartEditor() {
+            const path = currentFilePath;
+            flushReadingPlace();
+            if (path) localStorage.setItem(lastOpenedFilePathKey, path);
+            if (!isMacOS) return relaunch();
+            const saved = () => {
+                previewEditor.finish();
+                return path === currentFilePath && !autosaveInFlight && !isDocumentDirty() && !documentAlertMode;
+            };
+            setUpdateStatus('Opening the new copy of Lumina…');
+            try {
+                await handoffRestart(path, saved, () => exit(0));
+            } catch (error) {
+                setUpdateStatus('Restart paused. This window is still open.');
+                throw error;
+            }
+        }
+
+        const restartLumina = restartController({
+            confirm: (changed) => askDialog(
+                (changed ? 'A different build of Lumina is installed. ' : '') +
+                'Restart Lumina and reopen the last saved file? Active terminal and assistant sessions will end.',
+                { title: 'Restart Lumina', kind: 'info', okLabel: 'Restart', cancelLabel: 'Later' }
+            ),
+            flush: flushDocumentPersistence,
+            ready: () => !autosaveInFlight && !isDocumentDirty() && !documentAlertMode,
+            restart: restartEditor,
+            report: (message) => void messageDialog(message, { title: 'Restart Lumina', kind: 'warning' }),
+        });
+        watchInstalledBuild(() => { if (!installProgressTracking) void restartLumina(true); });
 
         function handleMenuCommand(command) {
             const id = normalizeMenuCommand(command);
@@ -5714,6 +5761,10 @@ async function replaceSelectionFromClipboard() {
                 case 'lumina_copy_html':
                     void copyPreviewHtml();
                     break;
+                case 'lumina_restart':
+                    if (installProgressTracking) setUpdateStatus('Wait for the installation to finish before restarting.');
+                    else void restartLumina();
+                    break;
                 case 'lumina_check_updates':
                     void runUpdateCheckFromMenu();
                     break;
@@ -5782,10 +5833,8 @@ shareRepoLink?.addEventListener('click', (event) => {
     void openGithub();
 });
         installProgressDismiss?.addEventListener('click', () => {
-            // Universal escape hatch: stop tracking and hide the card. Covers cases the
-            // completion/failure markers don't (Ctrl-C, network hang, unrecognized output).
-            endInstallProgressSession();
-            setUpdateStatus('Dismissed install progress. The terminal command keeps running.');
+            installProgressRoot.classList.add('hidden');
+            setUpdateStatus('Installing in the background…');
         });
         toggleSourceBtn.addEventListener('click', toggleSource);
         toggleTerminalBtn.addEventListener('click', () => toggleTerminal());
@@ -5874,7 +5923,10 @@ for (const type of ['select', 'keyup', 'mouseup', 'focus']) {
     editor.addEventListener(type, scheduleAssistantContextChips);
 }
 document.addEventListener('selectionchange', () => {
-    if (editor.hasFocus) scheduleAssistantContextChips();
+    if (editor.hasFocus) {
+        scheduleAssistantContextChips();
+        scheduleReadingPlaceSave();
+    }
     scheduleCommandAvailability();
 });
 for (const type of ['keyup', 'mouseup', 'focusin', 'focusout']) {
@@ -6628,6 +6680,7 @@ document.addEventListener('click', (event) => {
         }
 
         function scrollEditorMatchIntoView(start) {
+            previewPlace.reset();
             editor.reveal(start);
             // Sync the preview to the exact source offset, and don't let this
             // scroll's own events re-sync it from the top line.
@@ -7141,6 +7194,7 @@ document.addEventListener('click', (event) => {
 
         window.addEventListener('resize', resizeTerminals);
         window.addEventListener('beforeunload', () => {
+            flushReadingPlace();
             stopFilePoll();
             fileChangedUnlisten?.();
             terminalOutputUnlisten?.();
@@ -7177,6 +7231,7 @@ document.addEventListener('click', (event) => {
                         syncPreviewScrollToEditor();
                     }
                     outlinePane.track();
+                    scheduleReadingPlaceSave();
                 });
             },
             { passive: true }
@@ -7190,6 +7245,7 @@ document.addEventListener('click', (event) => {
                 previewScrollFrame = requestAnimationFrame(() => {
                     previewScrollFrame = null;
                     outlinePane.track();
+                    scheduleReadingPlaceSave();
                 });
             },
             { passive: true }
@@ -7262,7 +7318,18 @@ document.addEventListener('click', (event) => {
 
         async function bootstrap() {
             await refreshAppVersionBadge();
-            await loadInitialContent();
+            const handoff = isMacOS && isPrimaryWindow && '__TAURI_INTERNALS__' in window;
+            const resumePath = handoff ? await invoke('restart_document') : null;
+            if (resumePath) {
+                try {
+                    await openFilePath(resumePath);
+                } catch (error) {
+                    setUpdateStatus('Unable to reopen the document: ' + error);
+                }
+            } else {
+                await loadInitialContent();
+            }
+            if (handoff) await invoke('editor_ready', { document: currentFilePath });
             if ('requestIdleCallback' in window) {
                 window.requestIdleCallback(
                     () => {
@@ -7287,6 +7354,7 @@ document.addEventListener('click', (event) => {
         }, updateCheckIntervalMs);
 
         window.addEventListener('blur', () => {
+            flushReadingPlace();
             void flushDocumentPersistence();
         });
         window.addEventListener('focus', () => {

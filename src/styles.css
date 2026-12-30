@@ -896,6 +896,12 @@ body {
     background-color: rgba(249, 115, 22, 0.6);
 }
 
+/* Text selected in the preview, kept visible while typing to the assistant
+   (src/previewSelection.ts). */
+::highlight(preview-selection) {
+    background-color: rgba(96, 165, 250, 0.35);
+}
+
 .pane-resizer {
     width: 6px;
     cursor: col-resize;
@@ -1099,6 +1105,7 @@ body {
     display: none;
 }
 
+#preview .print-center,
 #preview .div-center {
     text-align: center;
 }

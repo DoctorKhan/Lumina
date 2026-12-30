@@ -20,7 +20,46 @@ export interface BlockLines {
     end: number;
 }
 
+// Interpret only a small set of Pandoc print directives at paragraph boundaries.
+// Keep the original tokens intact for editing, incremental diffs and line mapping.
+function printParagraph(text: string): string | null {
+    if (!text.startsWith('\\')) return null;
+    const center = /^\\begin\{center\}\s*([\s\S]+?)\s*\\end\{center\}$/.exec(text);
+    if (center) {
+        const content = center[1].replace(/^\\large\s*/, '');
+        const bold = /^\\bfseries\s+/.test(content);
+        const tag = bold ? 'h2' : 'p';
+        const title = content.replace(/^\\bfseries\s+/, '');
+        return `<${tag} class="print-center">${marked.parseInline(title)}</${tag}>\n`;
+    }
+    const lines = text.split('\n');
+    let first = 0;
+    for (const line of lines) {
+        if (!/^\\(?:thispagestyle\{\w+\}|pagestyle\{\w+\}|newpage|clearpage|vfill|begingroup|endgroup|small|Needspace\{[\d.]+\\baselineskip\}|linespread\{[\d.]+\}\\selectfont|setlength\{\\(?:parskip|parindent|leftskip)\}\{-?[\d.]+(?:pt|em)\})$/.test(line.trim())) break;
+        first++;
+    }
+    const rest = lines.slice(first).join('\n');
+    if (!rest) return '';
+    if (/^\\noindent\\rule\{[\d.]+\\linewidth\}\{[\d.]+pt\}$/.test(rest)) return '<hr>\n';
+    const prose = rest.replace(/^\\noindent(?:\\hspace\*?\{-?[\d.]+em\})?\s*/, '');
+    if (!first && prose === rest) return null;
+    return '<p>' + marked.parseInline(prose) + '</p>\n';
+}
+
 function renderBlock(token: Token): string {
+    if (token.type === 'paragraph') {
+        const html = printParagraph(token.text);
+        if (html !== null) return html;
+        if (token.text.includes('\\texttt{')) {
+            // Only prose text tokens, never code spans, links or raw HTML.
+            const tokens = token.tokens.map((part: Token) => {
+                if (part.type !== 'text' || part.tokens || part.escaped) return part;
+                const text = escapeHtml(part.text).replace(/\\texttt\{([\w.:-]+)\}/g, '<code>$1</code>');
+                return { ...part, text, escaped: true };
+            });
+            return marked.parser([{ ...token, tokens }]);
+        }
+    }
     if (!isDivFence(token)) return marked.parser([token]);
     return token.label ? `<p class="div-label">${escapeHtml(token.label)}</p>\n` : '';
 }

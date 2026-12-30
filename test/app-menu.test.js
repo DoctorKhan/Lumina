@@ -23,7 +23,7 @@ test("shortcuts use each platform's notation", () => {
 
 test("every menu command is forwarded by the backend and handled by the webview", () => {
   const ids = new Map([...rust.matchAll(/const (MENU_\w+): &str = "([^"]+)";/g)].map((m) => [m[1], m[2]]));
-  const forwarded = rust.slice(rust.indexOf("fn is_lumina_menu_id"), rust.indexOf("fn shell_quote"));
+  const forwarded = rust.slice(rust.indexOf("fn is_lumina_menu_id"), rust.indexOf("fn process_cwd"));
   const notCommands = new Set(["MENU_WINDOW", "MENU_HELP", "MENU_NO_RECENT_FILES"]);
   for (const [name, id] of ids) {
     if (notCommands.has(name)) continue;

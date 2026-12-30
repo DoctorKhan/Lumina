@@ -624,6 +624,8 @@ EOF
 }
 
 associate_markdown_files() {
+  # Preserve file associations when updating an existing installation.
+  if [[ "${LUMINA_IN_APP:-}" == "1" ]]; then return; fi
   if ! command -v duti >/dev/null 2>&1; then
     if command -v brew >/dev/null 2>&1 && confirm "Install duti to set file associations now?" "N"; then
       brew install duti

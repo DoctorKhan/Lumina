@@ -18,6 +18,45 @@ const BUNDLE_ID: &str = "com.doctorkhan.lumina";
 const INSTALLED_APP: &str = "/Applications/Lumina.app";
 const RELEASES: &str = "https://github.com/DoctorKhan/Lumina/releases/download";
 
+// Retain the launch path since moving the old bundle can change current_exe().
+pub struct RunningBuild(Option<(PathBuf, (u64, std::time::SystemTime))>);
+
+fn fingerprint(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    let id = std::os::unix::fs::MetadataExt::ino(&metadata);
+    #[cfg(not(unix))]
+    let id = metadata.len();
+    Some((id, metadata.modified().ok()?))
+}
+
+impl RunningBuild {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn bundle(&self) -> Option<&Path> {
+        let path = self.0.as_ref()?.0.parent()?.parent()?.parent()?;
+        (path.extension()? == "app").then_some(path)
+    }
+
+    pub fn capture() -> Self {
+        Self(std::env::current_exe().ok().and_then(|path| {
+            let identity = fingerprint(&path)?;
+            Some((path, identity))
+        }))
+    }
+}
+
+#[tauri::command]
+pub fn restart_state(app: AppHandle, build: State<'_, RunningBuild>) -> (bool, bool) {
+    let changed = build.inner().0.as_ref().is_some_and(|(path, original)| {
+        fingerprint(path).is_some_and(|current| current != *original)
+    });
+    let idle = app.state::<UpdateLock>().0.try_lock().is_ok();
+    (changed && idle, app.webview_windows().len() == 1)
+}
+
 /// Held while preparing or installing: every window checks for updates, and
 /// they must not write the same files at once.
 #[derive(Default)]
@@ -72,11 +111,18 @@ fn verify_app(app: &Path, version: &str) -> Result<(), String> {
             &["-extract", key, "raw", "-o", "-", text(&plist)?],
         )
     };
-    let (id, found) = (read("CFBundleIdentifier")?, read("CFBundleShortVersionString")?);
+    let (id, found) = (
+        read("CFBundleIdentifier")?,
+        read("CFBundleShortVersionString")?,
+    );
     if id != BUNDLE_ID || found != version {
         return Err(format!("Expected Lumina {version}, found {id} {found}"));
     }
-    if !app.join("Contents/MacOS").join(read("CFBundleExecutable")?).is_file() {
+    if !app
+        .join("Contents/MacOS")
+        .join(read("CFBundleExecutable")?)
+        .is_file()
+    {
         return Err("The app bundle is incomplete".to_string());
     }
     Ok(())
@@ -86,10 +132,18 @@ fn unpack(dmg: &Path, mount: &Path, app: &Path) -> Result<(), String> {
     fs::create_dir_all(mount).map_err(|error| error.to_string())?;
     run(
         "/usr/bin/hdiutil",
-        &["attach", "-nobrowse", "-readonly", "-quiet", "-mountpoint", text(mount)?, text(dmg)?],
+        &[
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-quiet",
+            "-mountpoint",
+            text(mount)?,
+            text(dmg)?,
+        ],
     )?;
-    let copied = text(&mount.join(APP_NAME))
-        .and_then(|source| run("/usr/bin/ditto", &[source, text(app)?]));
+    let copied =
+        text(&mount.join(APP_NAME)).and_then(|source| run("/usr/bin/ditto", &[source, text(app)?]));
     let _ = run("/usr/bin/hdiutil", &["detach", "-quiet", text(mount)?]);
     copied.map(|_| ())
 }
@@ -100,8 +154,18 @@ fn is_uploaded(url: &str) -> Result<bool, String> {
     let status = run(
         "/usr/bin/curl",
         &[
-            "-sSI", "--proto", "=https", "--connect-timeout", "30", "--max-time", "60",
-            "-o", "/dev/null", "-w", "%{http_code}", url,
+            "-sSI",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "60",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            url,
         ],
     )?;
     match status.as_str() {
@@ -134,8 +198,18 @@ fn prepare(updates: &Path, tag: &str) -> Result<Stage, String> {
     run(
         "/usr/bin/curl",
         &[
-            "-fsSL", "--proto", "=https", "--connect-timeout", "30", "--max-time", "900",
-            "--retry", "2", "-o", text(&dmg)?, &url,
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "900",
+            "--retry",
+            "2",
+            "-o",
+            text(&dmg)?,
+            &url,
         ],
     )?;
     let app = work.join(APP_NAME);
@@ -171,7 +245,10 @@ fn swap(staged: &Path, installed: &Path) -> Result<(), String> {
 }
 
 fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    let cache = app.path().app_cache_dir().map_err(|error| error.to_string())?;
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(|error| error.to_string())?;
     Ok(cache.join("updates"))
 }
 
@@ -179,6 +256,104 @@ fn updates_dir(app: &AppHandle) -> Result<PathBuf, String> {
 fn is_installed_app() -> bool {
     cfg!(target_os = "macos")
         && std::env::current_exe().is_ok_and(|exe| exe.starts_with(INSTALLED_APP))
+}
+
+// Only these two installer entry points are exposed to the webview. Never
+// accept shell text or a checkout path from a document.
+fn installer(tag: Option<&str>) -> Result<Command, String> {
+    let mut cmd = Command::new("/bin/bash");
+    cmd.env("PATH", crate::terminal_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LUMINA_IN_APP", "1")
+        .stdin(std::process::Stdio::null());
+    if let Some(tag) = tag {
+        version_of(tag)?;
+        cmd.env_remove("LUMINA_LOCAL_BUILD")
+            .env("GIT_REF", tag)
+            .args(["-c", "exec 2>&1; set -o pipefail; curl -fsSL --connect-timeout 30 --retry 2 https://raw.githubusercontent.com/DoctorKhan/Lumina/main/install.sh | /bin/bash"]);
+    } else {
+        let dir = crate::find_lumina_source_dir().ok_or("Lumina source checkout unavailable")?;
+        cmd.current_dir(dir)
+            .env("LUMINA_LOCAL_BUILD", "1")
+            .args(["-c", "exec /bin/bash install.sh 2>&1"]);
+    }
+    Ok(cmd)
+}
+
+fn collect_install(mut cmd: Command, mut progress: impl FnMut(String)) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let mut child = cmd
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Could not start installer: {e}"))?;
+    let mut tail = std::collections::VecDeque::new();
+    let mut complete = false;
+    for line in BufReader::new(child.stdout.take().unwrap()).split(b'\n') {
+        let Ok(bytes) = line else { break };
+        let line = String::from_utf8_lossy(&bytes);
+        match line.trim() {
+            "LUMINA_INSTALL_COMPLETE" => complete = true,
+            "LUMINA_INSTALL_FAILED" => complete = false,
+            "" => continue,
+            _ => {
+                if tail.len() == 6 {
+                    tail.pop_front();
+                }
+                tail.push_back(line.chars().take(260).collect::<String>());
+            }
+        }
+        progress(line.into_owned());
+    }
+    let status = child.wait().map_err(|e| e.to_string())?;
+    if status.success() && complete {
+        Ok(())
+    } else {
+        Err(format!(
+            "Installation did not finish ({status}).\n{}",
+            tail.into_iter().collect::<Vec<_>>().join("\n")
+        ))
+    }
+}
+
+#[tauri::command(async)]
+pub fn run_installer(
+    lock: State<'_, UpdateLock>,
+    tag: Option<String>,
+    progress: tauri::ipc::Channel<String>,
+) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("The installer requires macOS.".into());
+    }
+    let _guard = lock
+        .0
+        .try_lock()
+        .map_err(|_| "An update is already running.")?;
+    collect_install(installer(tag.as_deref())?, |line| {
+        let _ = progress.send(line);
+    })
+}
+
+#[cfg(all(test, unix))]
+mod background_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_installer_requires_marker_and_successful_exit() {
+        for (script, success) in [
+            ("echo step; echo LUMINA_INSTALL_COMPLETE", true),
+            ("echo step; echo LUMINA_INSTALL_COMPLETE; exit 1", false),
+            ("echo step; echo LUMINA_INSTALL_FAILED", false),
+            ("echo step", false),
+        ] {
+            let mut cmd = Command::new("/bin/bash");
+            cmd.args(["-c", script]);
+            let mut lines = vec![];
+            let result = collect_install(cmd, |line| lines.push(line));
+            assert_eq!(result.is_ok(), success);
+            assert_eq!(lines[0], "step");
+        }
+        assert!(installer(Some("v1.2.3; echo invalid")).is_err());
+    }
 }
 
 /// Gets `tag` ready to install, as far as that is possible right now.
@@ -225,7 +400,15 @@ mod tests {
     #[test]
     fn only_release_tags_are_accepted() {
         assert_eq!(version_of("v0.6.2"), Ok("0.6.2"));
-        for tag in ["0.6.2", "v0.6", "v0.6.2-beta", "v../../x", "v1.2.3/..", "v1..3", ""] {
+        for tag in [
+            "0.6.2",
+            "v0.6",
+            "v0.6.2-beta",
+            "v../../x",
+            "v1.2.3/..",
+            "v1..3",
+            "",
+        ] {
             assert!(version_of(tag).is_err(), "{tag}");
         }
     }
@@ -264,7 +447,10 @@ mod tests {
         verify_app(&updates.join("v0.6.1").join(APP_NAME), "0.6.1").unwrap();
         let started = std::time::Instant::now();
         prepare(&updates, "v0.6.1").unwrap();
-        assert!(started.elapsed().as_secs() < 2, "a ready update is not downloaded again");
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "a ready update is not downloaded again"
+        );
         // A release without a download yet leaves the prepared one alone.
         assert_eq!(prepare(&updates, "v0.0.0"), Ok(Stage::Pending));
         verify_app(&updates.join("v0.6.1").join(APP_NAME), "0.6.1").unwrap();

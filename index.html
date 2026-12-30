@@ -54,9 +54,10 @@
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z"/><path d="M19 16v4"/><path d="M17 18h4"/></svg>
                         <span id="toggle-ai-label" class="ai-toggle-label">Hermes</span>
                     </button>
-                    <button id="toggle-ai-menu-btn" type="button" class="ai-toggle-chevron pane-toggle-btn rounded-r-md px-1 py-1.5 text-[10px] text-violet-300/80 hover:text-white hover:bg-violet-900/70 border-l border-violet-800/60 transition-colors" title="Switch assistant (Claude / Cursor Agent / Hermes)" aria-label="Switch AI assistant" aria-haspopup="menu" aria-expanded="false"><svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+                    <button id="toggle-ai-menu-btn" type="button" class="ai-toggle-chevron pane-toggle-btn rounded-r-md px-1 py-1.5 text-[10px] text-violet-300/80 hover:text-white hover:bg-violet-900/70 border-l border-violet-800/60 transition-colors" title="Switch assistant (Claude / OpenAI Codex / Cursor Agent / Hermes)" aria-label="Switch AI assistant" aria-haspopup="menu" aria-expanded="false"><svg xmlns="http://www.w3.org/2000/svg" class="h-3 w-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
                     <div id="toggle-ai-menu" class="ai-toggle-menu hidden" role="menu">
                         <button type="button" class="ai-toggle-menu-item" data-ai-provider="claude" role="menuitemradio" aria-checked="false">Claude</button>
+                        <button type="button" class="ai-toggle-menu-item" data-ai-provider="codex" role="menuitemradio" aria-checked="false">OpenAI Codex</button>
                         <button type="button" class="ai-toggle-menu-item" data-ai-provider="agent" role="menuitemradio" aria-checked="false">Cursor Agent</button>
                         <button type="button" class="ai-toggle-menu-item" data-ai-provider="hermes" role="menuitemradio" aria-checked="true">Hermes</button>
                     </div>
@@ -253,6 +254,10 @@
                             <input id="agent-auto-rebuild-checkbox" type="checkbox" class="claude-auto-rebuild-checkbox" />
                             Auto rebuild
                         </label>
+                        <select id="codex-mode" class="claude-mode-select hidden" aria-label="Codex access" title="Ask is read-only. Agent can edit in the saved document’s folder.">
+                            <option value="ask" selected>Ask</option>
+                            <option value="">Agent</option>
+                        </select>
                         <select id="agent-mode" class="claude-mode-select" title="Execution mode for Cursor Agent">
                             <option value="" selected>Agent</option>
                             <option value="plan">Plan</option>

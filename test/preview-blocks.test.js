@@ -82,3 +82,27 @@ test('replacedSpan finds the smallest change', () => {
     assert.deepEqual(replacedSpan('aaa', 'aaaa'), { from: 3, to: 3, insert: 'a' });
     assert.deepEqual(replacedSpan('one two', 'one 2'), { from: 4, to: 7, insert: '2' });
 });
+
+test('Pandoc print directives render without shifting or rewriting source blocks', () => {
+    const source = ['\\thispagestyle{plain}', '\\begin{center}\n\\large\\bfseries Abstract\n\\end{center}',
+        'Two people', '\\Needspace{8\\baselineskip}', '\\newpage',
+        '\\linespread{1.0}\\selectfont\n\\setlength{\\leftskip}{1.5em}\n\\noindent\\hspace*{-1.5em}Anderson, *Journal*'].join('\n\n');
+    const tokens = marked.lexer(source);
+    const html = renderBlocks(tokens);
+    assert.match(html, /<h2 [^>]*class="print-center">Abstract<\/h2>/);
+    assert.match(html, /Anderson, <em>Journal<\/em>/);
+    assert.doesNotMatch(html, /\\/);
+    assert.equal(tokens.map(t => t.raw).join(''), source);
+    assert.equal(blockLines(tokens)[tokens.findIndex(t => t.raw === 'Two people')].start, 6);
+});
+
+test('print commands stay literal inside examples and incomplete environments', () => {
+    const source = ['~~~tex\n\\newpage\n~~~', '\\begin{center}\nDraft', 'Example: \\newpage'].join('\n\n');
+    const html = renderBlocks(marked.lexer(source));
+    assert.equal(html.replace(/ data-lumina-block="\d+"/g, ''), marked.parse(source));
+});
+
+test('inline TeX identifiers use code styling only in prose', () => {
+    const html = renderBlocks(marked.lexer('The \\texttt{GapContrast} checks & ' + '`\\texttt{literal}`'));
+    assert.match(html, /<code>GapContrast<\/code> checks &amp; <code>\\texttt\{literal\}<\/code>/);
+});

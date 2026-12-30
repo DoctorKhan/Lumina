@@ -137,6 +137,9 @@ export function formatEditorContext(context: EditorContext, { maxSelectionChars 
     const lines = [
         '<editor_context>',
         'Snapshot of the Lumina editor when the user sent the message below. Words like "this", "here" or "the selection" refer to it.',
+        ...(context.filePath
+            ? ['If the message asks for a change, make it in that file on disk rather than only replying with new text; with a selection, change only the selected text. Lumina reloads the file and shows the user a diff.']
+            : []),
         `file: ${context.filePath ?? '(unsaved document; not on disk)'}`
     ];
     if (context.section.length) lines.push(`section: ${context.section.join(' › ')}`);
